@@ -303,6 +303,7 @@ mod tests {
         let mut launch = open("ubuntu-latest", 1, LaunchState::Queued);
         launch.worker_id = Some(worker_id);
         launch.build_intent = Some(BuildLaunchIntent {
+            role: crate::state::PreparedLaunchRole::Build,
             profile: BuildCapacityProfile {
                 name: "prepared".into(),
                 worker_id,

@@ -7,9 +7,10 @@ use gradient_autoscaler::capacity::{BuildCapacityProfile, BuilderResources, Capa
 use gradient_autoscaler::catch_up::{catch_up, run_connection};
 use gradient_autoscaler::config::{BuildScalingConfig, BuildScalingMode, LauncherConfig};
 use gradient_autoscaler::events::{advance, finish_launch, record_connected_workers};
+use gradient_autoscaler::joint_planner::PlannedCapabilityWorker;
 use gradient_autoscaler::scaler::scale;
 use gradient_autoscaler::setup::setup;
-use gradient_autoscaler::state::{Launch, LaunchState, SecretKind};
+use gradient_autoscaler::state::{Launch, LaunchState, PreparedLaunchRole, SecretKind};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
@@ -182,7 +183,15 @@ async fn preview_uses_real_client_and_bounded_planner_without_persisting_proposa
 }
 
 async fn prepare(svc: &gradient_autoscaler::service::ConnectionService, age: Duration) -> Launch {
-    let profile = BuildCapacityProfile {
+    prepare_for_role(svc, age, PreparedLaunchRole::Build).await
+}
+
+async fn prepare_for_role(
+    svc: &gradient_autoscaler::service::ConnectionService,
+    age: Duration,
+    role: PreparedLaunchRole,
+) -> Launch {
+    let mut profile = BuildCapacityProfile {
         name: Uuid::new_v4().to_string(),
         worker_id: Uuid::new_v4(),
         capabilities: CapacityCapabilities {
@@ -200,6 +209,28 @@ async fn prepare(svc: &gradient_autoscaler::service::ConnectionService, age: Dur
             build_cores: Some(2),
         },
     };
+    if role == PreparedLaunchRole::Capability {
+        profile.capabilities.build = false;
+        profile.resources.cpu_count = 0;
+        profile.resources.ram_total_mb = 0;
+        profile.resources.cpu_core_score = 0;
+        profile.resources.build_cores = None;
+        return svc
+            .launcher
+            .prepare_capability_launch(
+                svc,
+                &PlannedCapabilityWorker {
+                    profile_index: 0,
+                    label: "x86".into(),
+                    worker_id: profile.worker_id,
+                },
+                &profile,
+                policy().policy().startup_grace,
+                OffsetDateTime::now_utc() - age,
+            )
+            .await
+            .unwrap();
+    }
     svc.launcher
         .prepare_build_launch(
             svc,
@@ -231,7 +262,13 @@ async fn preview_credits_only_fresh_registered_intents_and_keeps_all_open_launch
     let expired = prepare(&fixture.svc, Duration::minutes(3)).await;
     let not_started = prepare(&fixture.svc, Duration::seconds(1)).await;
     let connected = prepare(&fixture.svc, Duration::seconds(1)).await;
-    for launch in [&fresh, &expired, &connected] {
+    let capability = prepare_for_role(
+        &fixture.svc,
+        Duration::seconds(1),
+        PreparedLaunchRole::Capability,
+    )
+    .await;
+    for launch in [&fresh, &expired, &connected, &capability] {
         assert!(
             fixture
                 .svc

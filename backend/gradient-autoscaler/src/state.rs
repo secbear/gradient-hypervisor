@@ -45,15 +45,34 @@ pub struct Launch {
 #[serde(deny_unknown_fields)]
 pub struct BuildLaunchIntent {
     pub profile: BuildCapacityProfile,
+    #[serde(default, skip_serializing_if = "PreparedLaunchRole::is_build")]
+    pub role: PreparedLaunchRole,
     #[serde(with = "time::serde::rfc3339")]
     pub startup_deadline: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesLaunchSpec>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparedLaunchRole {
+    #[default]
+    Build,
+    Capability,
+}
+
+impl PreparedLaunchRole {
+    fn is_build(&self) -> bool {
+        *self == Self::Build
+    }
+}
+
 impl BuildLaunchIntent {
     fn validate(&self, launch: &Launch) -> anyhow::Result<()> {
-        self.profile.validate()?;
+        match self.role {
+            PreparedLaunchRole::Build => self.profile.validate()?,
+            PreparedLaunchRole::Capability => self.profile.validate_role_only()?,
+        }
         ensure!(
             launch.worker_id == Some(self.profile.worker_id),
             "build launch identity differs from its assessed profile"
@@ -551,6 +570,7 @@ mod tests {
             ..Launch::new(connection, external, "builder")
         };
         launch.build_intent = Some(BuildLaunchIntent {
+            role: PreparedLaunchRole::Build,
             profile: BuildCapacityProfile {
                 name: "builder".into(),
                 worker_id,
@@ -572,6 +592,110 @@ mod tests {
             kubernetes: None,
         });
         launch
+    }
+
+    #[test]
+    fn launch_role_preserves_the_legacy_builder_wire_format() {
+        let legacy = serde_json::json!({
+            "profile": {
+                "name": "builder",
+                "worker_id": "00000000-0000-0000-0000-000000000001",
+                "capabilities": {
+                    "core": false, "federate": false, "eval": false, "build": true,
+                    "cache": false, "network": false, "secrets": false, "exec": false,
+                },
+                "resources": {
+                    "architectures": ["x86_64-linux"], "system_features": [],
+                    "max_concurrent_builds": 4, "cpu_count": 4, "ram_total_mb": 16000,
+                    "cpu_core_score": 4000, "build_cores": null,
+                },
+            },
+            "startup_deadline": "2026-11-20T12:02:00Z",
+        });
+        let intent: BuildLaunchIntent = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(intent.role, PreparedLaunchRole::Build);
+        assert_eq!(serde_json::to_value(&intent).unwrap(), legacy);
+        let mut capability = legacy.clone();
+        capability["role"] = "capability".into();
+        capability["profile"]["capabilities"]["build"] = false.into();
+        capability["profile"]["capabilities"]["eval"] = true.into();
+        capability["profile"]["resources"]["cpu_count"] = 0.into();
+        capability["profile"]["resources"]["ram_total_mb"] = 0.into();
+        capability["profile"]["resources"]["cpu_core_score"] = 0.into();
+        let intent: BuildLaunchIntent = serde_json::from_value(capability.clone()).unwrap();
+        assert_eq!(intent.role, PreparedLaunchRole::Capability);
+        assert_eq!(serde_json::to_value(&intent).unwrap(), capability);
+        let mut unknown = legacy;
+        unknown["role"] = "unknown".into();
+        assert!(serde_json::from_value::<BuildLaunchIntent>(unknown).is_err());
+    }
+
+    #[tokio::test]
+    async fn capability_intent_requires_an_explicit_supported_role() {
+        let state = State::memory().await.unwrap();
+        let mut launch = prepared_launch("a", "role-only");
+        let intent = launch.build_intent.as_mut().unwrap();
+        intent.profile.capabilities.build = false;
+        intent.profile.capabilities.eval = true;
+        intent.profile.resources.cpu_count = 0;
+        intent.profile.resources.ram_total_mb = 0;
+        intent.profile.resources.max_concurrent_builds = 0;
+        assert!(state.insert_launch(&launch).await.is_err());
+        launch.build_intent.as_mut().unwrap().role = PreparedLaunchRole::Capability;
+        state.insert_launch(&launch).await.unwrap();
+        let saved = state.launch("a", launch.id).await.unwrap().unwrap();
+        assert_eq!(saved.worker_id, launch.worker_id);
+        assert_eq!(saved.build_intent, launch.build_intent);
+
+        for capabilities in [
+            CapacityCapabilities::default(),
+            CapacityCapabilities {
+                build: true,
+                eval: true,
+                ..Default::default()
+            },
+            CapacityCapabilities {
+                eval: true,
+                core: true,
+                ..Default::default()
+            },
+            CapacityCapabilities {
+                eval: true,
+                federate: true,
+                ..Default::default()
+            },
+            CapacityCapabilities {
+                eval: true,
+                cache: true,
+                ..Default::default()
+            },
+            CapacityCapabilities {
+                secrets: true,
+                exec: true,
+                ..Default::default()
+            },
+        ] {
+            let mut invalid = prepared_launch("a", "invalid-role");
+            let intent = invalid.build_intent.as_mut().unwrap();
+            intent.role = PreparedLaunchRole::Capability;
+            intent.profile.capabilities = capabilities;
+            assert!(state.insert_launch(&invalid).await.is_err());
+        }
+        let mut network = prepared_launch("a", "network");
+        let intent = network.build_intent.as_mut().unwrap();
+        intent.role = PreparedLaunchRole::Capability;
+        intent.profile.capabilities.build = false;
+        intent.profile.capabilities.network = true;
+        intent.profile.resources.max_concurrent_builds = 0;
+        assert!(state.insert_launch(&network).await.is_err());
+        network
+            .build_intent
+            .as_mut()
+            .unwrap()
+            .profile
+            .resources
+            .max_concurrent_builds = 1;
+        state.insert_launch(&network).await.unwrap();
     }
 
     #[tokio::test]

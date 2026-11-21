@@ -427,6 +427,15 @@ impl BuildCapacityProfile {
         Ok(())
     }
 
+    pub(crate) fn validate_role_only(&self) -> anyhow::Result<()> {
+        ensure!(!self.capabilities.build, "role-only profile permits builds");
+        ensure!(
+            !self.capabilities.core && !self.capabilities.federate && !self.capabilities.cache,
+            "role-only profile has unsupported worker capabilities"
+        );
+        self.validate_general(self.capabilities)
+    }
+
     fn validate_general(&self, capabilities: CapacityCapabilities) -> anyhow::Result<()> {
         ensure!(
             !self.name.trim().is_empty(),

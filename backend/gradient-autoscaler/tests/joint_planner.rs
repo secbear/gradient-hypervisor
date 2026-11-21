@@ -273,6 +273,7 @@ impl Case {
         launch.worker_id = Some(saved_profile.worker_id);
         launch.dispatched_at = parse_timestamp(CAPTURED).unwrap() - Duration::seconds(age);
         launch.build_intent = Some(BuildLaunchIntent {
+            role: gradient_autoscaler::state::PreparedLaunchRole::Build,
             profile: saved_profile,
             startup_deadline: launch.dispatched_at + self.policy.startup_grace,
             kubernetes: None,
@@ -711,6 +712,7 @@ fn an_unmapped_saved_builder_can_cover_roles_but_not_unassessed_build_resources(
     launch.dispatched_at = parse_timestamp(CAPTURED).unwrap() - Duration::seconds(30);
     launch.registration_started = true;
     launch.build_intent = Some(BuildLaunchIntent {
+        role: gradient_autoscaler::state::PreparedLaunchRole::Build,
         profile: tracked.profile,
         startup_deadline: launch.dispatched_at + Duration::seconds(120),
         kubernetes: None,

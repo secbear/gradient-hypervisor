@@ -6,7 +6,7 @@ use crate::capacity::{
 use crate::config::{BuildScalingMode, LauncherConfig};
 use crate::planner::{Limits, backed_off_labels};
 use crate::service::ConnectionService;
-use crate::state::{Launch, LaunchState};
+use crate::state::{Launch, LaunchState, PreparedLaunchRole};
 use anyhow::{Context, ensure};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -121,6 +121,7 @@ pub(crate) fn build_preview_request(
     }
     for launch in open {
         if let Some(intent) = &launch.build_intent
+            && intent.role == PreparedLaunchRole::Build
             && launch.cleanup_outcome.is_none()
             && launch.registration_started
             && launch.state < LaunchState::Connected

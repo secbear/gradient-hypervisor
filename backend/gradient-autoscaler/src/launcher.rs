@@ -1,6 +1,7 @@
 use crate::build_planner::{BuildScalingPolicy, PlannedBuildWorker};
-use crate::capacity::BuildCapacityProfile;
+use crate::capacity::{BuildCapacityProfile, CapabilityProfile};
 use crate::github::GitHubLauncher;
+use crate::joint_planner::PlannedCapabilityWorker;
 use crate::kinds::Kind;
 use crate::kubernetes::KubernetesLauncher;
 use crate::service::ConnectionService;
@@ -22,6 +23,27 @@ pub enum Progress {
 }
 
 impl Launcher {
+    pub async fn prepare_capability_launch(
+        &self,
+        svc: &ConnectionService,
+        planned: &PlannedCapabilityWorker,
+        profile: &CapabilityProfile,
+        startup_grace: time::Duration,
+        now: OffsetDateTime,
+    ) -> anyhow::Result<Launch> {
+        svc.ensure_mutations_allowed()?;
+        match self {
+            Self::Kubernetes(kubernetes) => {
+                kubernetes
+                    .prepare_capability_launch(svc, planned, profile, startup_grace, now)
+                    .await
+            }
+            Self::GitHub(_) => {
+                anyhow::bail!("prepared capability launches are not supported for GitHub Actions")
+            }
+        }
+    }
+
     pub async fn prepare_build_launch(
         &self,
         svc: &ConnectionService,

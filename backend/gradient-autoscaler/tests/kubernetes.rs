@@ -8,10 +8,11 @@ use gradient_autoscaler::catch_up::catch_up;
 use gradient_autoscaler::config::{BuildScalingConfig, BuildScalingMode, WorkerCapabilities};
 use gradient_autoscaler::github::oidc::OidcVerifier;
 use gradient_autoscaler::http::{App, router};
+use gradient_autoscaler::joint_planner::PlannedCapabilityWorker;
 use gradient_autoscaler::kubernetes::client::KubernetesClient;
 use gradient_autoscaler::scaler::scale;
 use gradient_autoscaler::setup::setup;
-use gradient_autoscaler::state::{Launch, LaunchState, State};
+use gradient_autoscaler::state::{Launch, LaunchState, PreparedLaunchRole, State};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::DeleteOptions;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -133,6 +134,31 @@ fn build_policy() -> BuildScalingPolicy {
         startup_grace: Duration::minutes(2),
         max_new_workers: 2,
         fallback_ram_mb: 2_000,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedWorker {
+    Build,
+    Eval,
+    Network,
+    EvalNetwork,
+}
+
+impl PreparedWorker {
+    fn profile(self) -> BuildCapacityProfile {
+        let mut profile = build_profile();
+        if self != Self::Build {
+            profile.capabilities = CapacityCapabilities {
+                eval: matches!(self, Self::Eval | Self::EvalNetwork),
+                network: matches!(self, Self::Network | Self::EvalNetwork),
+                ..Default::default()
+            };
+            profile.resources.cpu_count = 0;
+            profile.resources.cpu_core_score = 0;
+            profile.resources.ram_total_mb = 0;
+        }
+        profile
     }
 }
 
@@ -431,30 +457,51 @@ async fn prepare(
     profile: &BuildCapacityProfile,
     now: OffsetDateTime,
 ) -> Launch {
-    svc.launcher
-        .prepare_build_launch(
-            svc,
-            &PlannedBuildWorker {
-                profile_index: 0,
-                label: "x86".into(),
-                worker_id: profile.worker_id,
-            },
-            profile,
-            &build_policy(),
-            now,
-        )
-        .await
-        .unwrap()
+    if profile.capabilities.build {
+        svc.launcher
+            .prepare_build_launch(
+                svc,
+                &PlannedBuildWorker {
+                    profile_index: 0,
+                    label: "x86".into(),
+                    worker_id: profile.worker_id,
+                },
+                profile,
+                &build_policy(),
+                now,
+            )
+            .await
+            .unwrap()
+    } else {
+        svc.launcher
+            .prepare_capability_launch(
+                svc,
+                &PlannedCapabilityWorker {
+                    profile_index: 0,
+                    label: "x86".into(),
+                    worker_id: profile.worker_id,
+                },
+                profile,
+                build_policy().startup_grace,
+                now,
+            )
+            .await
+            .unwrap()
+    }
 }
 
 #[tokio::test]
 async fn catch_up_recovers_each_lost_creation_response_with_the_same_worker_and_credential() {
     use base64::Engine as _;
-    for lost in [
-        LostResponse::Secret,
-        LostResponse::Registration,
-        LostResponse::Pod,
-        LostResponse::Owner,
+    for (worker, lost) in [
+        (PreparedWorker::Build, LostResponse::Secret),
+        (PreparedWorker::Build, LostResponse::Registration),
+        (PreparedWorker::Build, LostResponse::Pod),
+        (PreparedWorker::Build, LostResponse::Owner),
+        (PreparedWorker::Eval, LostResponse::Secret),
+        (PreparedWorker::Network, LostResponse::Registration),
+        (PreparedWorker::EvalNetwork, LostResponse::Pod),
+        (PreparedWorker::EvalNetwork, LostResponse::Owner),
     ] {
         let server = MockServer::start().await;
         let objects = prepared_objects(&server, lost).await;
@@ -465,7 +512,7 @@ async fn catch_up_recovers_each_lost_creation_response_with_the_same_worker_and_
             gradient_autoscaler::state::State::open(&state_path)
                 .await
                 .unwrap();
-        let profile = build_profile();
+        let profile = worker.profile();
         let launch = prepare(&fixture.svc, &profile, OffsetDateTime::now_utc()).await;
         assert_eq!(launch.worker_id, Some(profile.worker_id));
         assert_eq!(received(&server, "POST", PODS).await.len(), 0);
@@ -495,6 +542,16 @@ async fn catch_up_recovers_each_lost_creation_response_with_the_same_worker_and_
             .unwrap()
             .unwrap();
         assert_eq!(restored.build_intent, launch.build_intent);
+        let intent = restored.build_intent.as_ref().unwrap();
+        assert_eq!(intent.profile, profile);
+        assert_eq!(
+            intent.role,
+            if worker == PreparedWorker::Build {
+                PreparedLaunchRole::Build
+            } else {
+                PreparedLaunchRole::Capability
+            }
+        );
         catch_up(&restarted.svc).await;
         catch_up(&restarted.svc).await;
         let recovered = restarted
@@ -521,6 +578,38 @@ async fn catch_up_recovers_each_lost_creation_response_with_the_same_worker_and_
                 objects.secret.as_ref().unwrap()["metadata"]["ownerReferences"][0]["uid"],
                 "pod-uid"
             );
+            let env = objects.pod.as_ref().unwrap()["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap();
+            for (name, value) in [
+                (
+                    "GRADIENT_WORKER_CAPABILITIES_BUILD",
+                    profile.capabilities.build.to_string(),
+                ),
+                (
+                    "GRADIENT_WORKER_CAPABILITIES_NETWORK",
+                    profile.capabilities.network.to_string(),
+                ),
+                (
+                    "GRADIENT_WORKER_CAPABILITIES_EVAL",
+                    profile.capabilities.eval.to_string(),
+                ),
+                ("GRADIENT_WORKER_CAPABILITIES_SECRETS", "false".into()),
+                ("GRADIENT_WORKER_CAPABILITIES_EXEC", "false".into()),
+                ("GRADIENT_WORKER_BUILD_MAX_CONCURRENT", "4".into()),
+                (
+                    "GRADIENT_WORKER_SYSTEM_ARCHITECTURES",
+                    "x86_64-linux".into(),
+                ),
+                ("GRADIENT_WORKER_SYSTEM_FEATURES", "kvm".into()),
+            ] {
+                let entries = env
+                    .iter()
+                    .filter(|entry| entry["name"] == name)
+                    .collect::<Vec<_>>();
+                assert_eq!(entries.len(), 1, "{worker:?}, {lost:?}: {name}");
+                assert_eq!(entries[0]["value"], value, "{worker:?}, {lost:?}: {name}");
+            }
         }
         let token = std::str::from_utf8(
             &base64::engine::general_purpose::STANDARD
@@ -539,8 +628,9 @@ async fn catch_up_recovers_each_lost_creation_response_with_the_same_worker_and_
             json_of(&registrations[0]),
             json!({
                 "worker_id": profile.worker_id, "display_name": format!("k8s-x86-{}", launch.id),
-                "enable_build": true, "enable_network": true, "enable_secrets": false,
-                "enable_exec": false, "enable_eval": false, "token": token
+                "enable_build": profile.capabilities.build,
+                "enable_network": profile.capabilities.network, "enable_secrets": false,
+                "enable_exec": false, "enable_eval": profile.capabilities.eval, "token": token
             })
         );
     }
@@ -610,17 +700,38 @@ async fn catch_up_records_connection_without_live_data_and_keeps_unready_workers
 
 #[tokio::test]
 async fn catch_up_closes_prepared_pods_using_phase_and_observed_connection() {
-    for (phase, connected, outcome) in [
-        (Some("Succeeded"), true, LaunchState::Completed),
-        (Some("Succeeded"), false, LaunchState::Failed),
-        (Some("Failed"), true, LaunchState::Failed),
-        (None, true, LaunchState::Failed),
-        (None, false, LaunchState::Failed),
+    for (worker, phase, connected, outcome) in [
+        (
+            PreparedWorker::Build,
+            Some("Succeeded"),
+            true,
+            LaunchState::Completed,
+        ),
+        (
+            PreparedWorker::Build,
+            Some("Succeeded"),
+            false,
+            LaunchState::Failed,
+        ),
+        (
+            PreparedWorker::Build,
+            Some("Failed"),
+            true,
+            LaunchState::Failed,
+        ),
+        (PreparedWorker::Build, None, true, LaunchState::Failed),
+        (PreparedWorker::Build, None, false, LaunchState::Failed),
+        (
+            PreparedWorker::EvalNetwork,
+            Some("Succeeded"),
+            true,
+            LaunchState::Completed,
+        ),
     ] {
         let server = MockServer::start().await;
         let objects = prepared_objects(&server, LostResponse::None).await;
         let fixture = common::kubernetes_service(&server.uri()).await;
-        let launch = prepare(&fixture.svc, &build_profile(), OffsetDateTime::now_utc()).await;
+        let launch = prepare(&fixture.svc, &worker.profile(), OffsetDateTime::now_utc()).await;
         catch_up(&fixture.svc).await;
         if connected {
             {
@@ -688,16 +799,19 @@ async fn catch_up_closes_prepared_pods_using_phase_and_observed_connection() {
 
 #[tokio::test]
 async fn catch_up_expires_startup_and_cleans_orphan_credentials_without_launching() {
-    for lost in [
-        None,
-        Some(LostResponse::Secret),
-        Some(LostResponse::Registration),
-        Some(LostResponse::None),
+    for (worker, lost) in [
+        (PreparedWorker::Build, None),
+        (PreparedWorker::Build, Some(LostResponse::Secret)),
+        (PreparedWorker::Build, Some(LostResponse::Registration)),
+        (PreparedWorker::Build, Some(LostResponse::None)),
+        (PreparedWorker::Eval, None),
+        (PreparedWorker::Network, Some(LostResponse::Registration)),
+        (PreparedWorker::EvalNetwork, Some(LostResponse::None)),
     ] {
         let server = MockServer::start().await;
         let objects = prepared_objects(&server, lost.unwrap_or(LostResponse::None)).await;
         let mut fixture = common::kubernetes_service(&server.uri()).await;
-        let launch = prepare(&fixture.svc, &build_profile(), OffsetDateTime::now_utc()).await;
+        let launch = prepare(&fixture.svc, &worker.profile(), OffsetDateTime::now_utc()).await;
         if let Some(lost) = lost {
             let result = fixture
                 .svc
@@ -765,7 +879,11 @@ async fn catch_up_expires_startup_and_cleans_orphan_credentials_without_launchin
 
 #[tokio::test]
 async fn catch_up_retains_open_cleanup_across_restart_until_objects_disappear() {
-    for deleting in [LostResponse::PodDelete, LostResponse::SecretDelete] {
+    for (worker, deleting) in [
+        (PreparedWorker::Build, LostResponse::PodDelete),
+        (PreparedWorker::Build, LostResponse::SecretDelete),
+        (PreparedWorker::EvalNetwork, LostResponse::PodDelete),
+    ] {
         let server = MockServer::start().await;
         let objects = prepared_objects(&server, LostResponse::None).await;
         let directory = tempfile::tempdir().unwrap();
@@ -773,7 +891,7 @@ async fn catch_up_retains_open_cleanup_across_restart_until_objects_disappear() 
         let mut fixture = common::kubernetes_service(&server.uri()).await;
         Arc::get_mut(&mut fixture.svc).unwrap().state = State::open(&state_path).await.unwrap();
         Arc::get_mut(&mut fixture.svc).unwrap().conn.max_launches = 1;
-        let launch = prepare(&fixture.svc, &build_profile(), OffsetDateTime::now_utc()).await;
+        let launch = prepare(&fixture.svc, &worker.profile(), OffsetDateTime::now_utc()).await;
         catch_up(&fixture.svc).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/teams/ops/workers/demand"))
@@ -1461,6 +1579,52 @@ async fn preview_catch_up_does_not_resume_prepared_cleanup() {
     let before = fixture.svc.state.open_launches("ops").await.unwrap();
     let objects_before = objects.lock().unwrap().clone();
     let requests_before = server.received_requests().await.unwrap().len();
+    for mode in [BuildScalingMode::Preview, BuildScalingMode::JointPreview] {
+        Arc::get_mut(&mut fixture.svc)
+            .unwrap()
+            .conn
+            .build_scaling
+            .as_mut()
+            .unwrap()
+            .mode = mode;
+        let profile = PreparedWorker::EvalNetwork.profile();
+        let error = fixture
+            .svc
+            .launcher
+            .prepare_capability_launch(
+                &fixture.svc,
+                &PlannedCapabilityWorker {
+                    profile_index: 0,
+                    label: "x86".into(),
+                    worker_id: profile.worker_id,
+                },
+                &profile,
+                build_policy().startup_grace,
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("disabled in build scaling preview")
+        );
+        assert_eq!(
+            fixture.svc.state.open_launches("ops").await.unwrap(),
+            before
+        );
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            requests_before
+        );
+    }
+    Arc::get_mut(&mut fixture.svc)
+        .unwrap()
+        .conn
+        .build_scaling
+        .as_mut()
+        .unwrap()
+        .mode = BuildScalingMode::Preview;
     assert!(
         fixture
             .svc
@@ -1683,6 +1847,76 @@ async fn prepared_launch_rejects_capacity_environment_overrides_before_http() {
 }
 
 #[tokio::test]
+async fn capability_preparation_rejects_invalid_profiles_grace_and_permissions_before_http() {
+    for (invalid, expected) in [
+        ("build", "role-only profile permits builds"),
+        ("unsupported", "unsupported worker capabilities"),
+        ("no_roles", "no supported role"),
+        ("grace", "startup grace must be positive"),
+        ("permission", "exceeds connection permissions"),
+        ("architecture", "assessed profile differs"),
+        ("features", "assessed profile differs"),
+        ("slots", "assessed profile differs"),
+    ] {
+        let server = MockServer::start().await;
+        let mut fixture = common::kubernetes_service(&server.uri()).await;
+        let mut profile = PreparedWorker::EvalNetwork.profile();
+        let mut grace = build_policy().startup_grace;
+        match invalid {
+            "build" => profile.capabilities.build = true,
+            "unsupported" => profile.capabilities.cache = true,
+            "no_roles" => {
+                profile.capabilities.eval = false;
+                profile.capabilities.network = false;
+            }
+            "grace" => grace = Duration::ZERO,
+            "permission" => {
+                Arc::get_mut(&mut fixture.svc)
+                    .unwrap()
+                    .conn
+                    .worker_capabilities
+                    .eval = false;
+            }
+            "architecture" => profile.resources.architectures = vec!["aarch64-linux".into()],
+            "features" => profile.resources.system_features.clear(),
+            "slots" => profile.resources.max_concurrent_builds = 1,
+            _ => unreachable!(),
+        }
+        let error = fixture
+            .svc
+            .launcher
+            .prepare_capability_launch(
+                &fixture.svc,
+                &PlannedCapabilityWorker {
+                    profile_index: 0,
+                    label: "x86".into(),
+                    worker_id: profile.worker_id,
+                },
+                &profile,
+                grace,
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{invalid}: {error:#}");
+        assert!(
+            fixture
+                .svc
+                .state
+                .open_launches("ops")
+                .await
+                .unwrap()
+                .is_empty(),
+            "{invalid}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "{invalid}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn prepared_connection_keeps_history_without_overwriting_legacy_profiles() {
     let server = MockServer::start().await;
     let objects = prepared_objects(&server, LostResponse::None).await;
@@ -1786,7 +2020,7 @@ async fn a_bound_secret_missing_before_registration_is_not_recreated() {
 #[tokio::test]
 async fn prepared_launch_does_not_recreate_missing_credentials_or_foreign_owned_objects() {
     use base64::Engine as _;
-    for corruption in [
+    for (worker, corruption) in [
         "owner",
         "secret_label",
         "pod_label",
@@ -1801,11 +2035,15 @@ async fn prepared_launch_does_not_recreate_missing_credentials_or_foreign_owned_
         "automatic_cores",
         "automatic_features",
         "automatic_score",
-    ] {
+    ]
+    .into_iter()
+    .map(|corruption| (PreparedWorker::Build, corruption))
+    .chain([(PreparedWorker::EvalNetwork, "owner")])
+    {
         let server = MockServer::start().await;
         let objects = prepared_objects(&server, LostResponse::None).await;
         let mut fixture = common::kubernetes_service(&server.uri()).await;
-        let mut profile = build_profile();
+        let mut profile = worker.profile();
         if corruption == "automatic_features" {
             profile.resources.system_features.clear();
             if let gradient_autoscaler::launcher::Launcher::Kubernetes(launcher) =
@@ -1938,11 +2176,18 @@ async fn prepared_launch_does_not_recreate_missing_credentials_or_foreign_owned_
 
 #[tokio::test]
 async fn prepared_launch_rejects_scope_or_permission_changes_before_creating_resources() {
-    for change in ["team", "permissions", "namespace"] {
+    for (worker, change) in [
+        (PreparedWorker::Build, "team"),
+        (PreparedWorker::Build, "permissions"),
+        (PreparedWorker::Build, "namespace"),
+        (PreparedWorker::Eval, "permissions"),
+        (PreparedWorker::Network, "team"),
+        (PreparedWorker::EvalNetwork, "namespace"),
+    ] {
         let server = MockServer::start().await;
         let _objects = prepared_objects(&server, LostResponse::None).await;
         let mut fixture = common::kubernetes_service(&server.uri()).await;
-        let launch = prepare(&fixture.svc, &build_profile(), OffsetDateTime::now_utc()).await;
+        let launch = prepare(&fixture.svc, &worker.profile(), OffsetDateTime::now_utc()).await;
         match change {
             "team" => {
                 Mock::given(method("GET"))
@@ -1953,11 +2198,15 @@ async fn prepared_launch_rejects_scope_or_permission_changes_before_creating_res
                     .await;
             }
             "permissions" => {
-                Arc::get_mut(&mut fixture.svc)
+                let permissions = &mut Arc::get_mut(&mut fixture.svc)
                     .unwrap()
                     .conn
-                    .worker_capabilities
-                    .network = false
+                    .worker_capabilities;
+                if worker == PreparedWorker::Eval {
+                    permissions.eval = false;
+                } else {
+                    permissions.network = false;
+                }
             }
             "namespace" => {
                 if let gradient_autoscaler::launcher::Launcher::Kubernetes(launcher) =

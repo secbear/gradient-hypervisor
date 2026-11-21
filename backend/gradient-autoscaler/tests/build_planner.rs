@@ -185,6 +185,7 @@ impl Case {
         launch.worker_id = Some(worker_id);
         launch.dispatched_at = parse_timestamp(CAPTURED).unwrap() - age;
         launch.build_intent = Some(BuildLaunchIntent {
+            role: gradient_autoscaler::state::PreparedLaunchRole::Build,
             profile: saved_profile,
             startup_deadline: launch.dispatched_at + self.policy.startup_grace,
             kubernetes: None,

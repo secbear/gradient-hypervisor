@@ -6,12 +6,13 @@ use super::pod::{
     capacity_nix_config, pod_name, progress_of,
 };
 use crate::build_planner::{BuildScalingPolicy, PlannedBuildWorker};
-use crate::capacity::BuildCapacityProfile;
+use crate::capacity::{BuildCapacityProfile, CapabilityProfile};
 use crate::gradient::{TeamWorker, worker_server_url};
+use crate::joint_planner::PlannedCapabilityWorker;
 use crate::launcher::Progress;
 use crate::rest::status_of;
 use crate::service::ConnectionService;
-use crate::state::{BuildLaunchIntent, Launch, LaunchState};
+use crate::state::{BuildLaunchIntent, Launch, LaunchState, PreparedLaunchRole};
 use anyhow::{Context, ensure};
 use base64::Engine as _;
 use k8s_openapi::api::core::v1::{Container, Pod as NativePod, PodSpec, Secret};
@@ -538,18 +539,71 @@ impl KubernetesLauncher {
     ) -> anyhow::Result<Launch> {
         svc.ensure_mutations_allowed()?;
         profile.validate()?;
+        self.prepare_worker_launch(
+            svc,
+            &planned.label,
+            planned.worker_id,
+            BuildLaunchIntent {
+                profile: profile.clone(),
+                role: PreparedLaunchRole::Build,
+                startup_deadline: now
+                    .checked_add(policy.startup_grace)
+                    .context("startup deadline overflows")?,
+                kubernetes: None,
+            },
+            now,
+        )
+        .await
+    }
+
+    pub async fn prepare_capability_launch(
+        &self,
+        svc: &ConnectionService,
+        planned: &PlannedCapabilityWorker,
+        profile: &CapabilityProfile,
+        startup_grace: time::Duration,
+        now: OffsetDateTime,
+    ) -> anyhow::Result<Launch> {
+        svc.ensure_mutations_allowed()?;
+        profile.validate_role_only()?;
+        self.prepare_worker_launch(
+            svc,
+            &planned.label,
+            planned.worker_id,
+            BuildLaunchIntent {
+                profile: profile.clone(),
+                role: PreparedLaunchRole::Capability,
+                startup_deadline: now
+                    .checked_add(startup_grace)
+                    .context("startup deadline overflows")?,
+                kubernetes: None,
+            },
+            now,
+        )
+        .await
+    }
+
+    async fn prepare_worker_launch(
+        &self,
+        svc: &ConnectionService,
+        label: &str,
+        worker_id: Uuid,
+        mut intent: BuildLaunchIntent,
+        now: OffsetDateTime,
+    ) -> anyhow::Result<Launch> {
+        let profile = &intent.profile;
         ensure!(
-            planned.worker_id == profile.worker_id,
+            worker_id == profile.worker_id,
             "planned worker identity differs from profile"
         );
         ensure!(
-            policy.startup_grace > time::Duration::ZERO,
+            intent.startup_deadline > now,
             "startup grace must be positive"
         );
         let pool = self
             .config
             .pools
-            .get(&planned.label)
+            .get(label)
             .context("planned pool is not configured")?;
         pool.validate_capacity_environment()?;
         ensure!(
@@ -575,9 +629,9 @@ impl KubernetesLauncher {
         let launch_id = Uuid::new_v4();
         let mut launch = Launch {
             id: launch_id,
-            worker_id: Some(planned.worker_id),
+            worker_id: Some(worker_id),
             dispatched_at: now,
-            ..Launch::new(&svc.conn.name, &pod_name(launch_id), &planned.label)
+            ..Launch::new(&svc.conn.name, &pod_name(launch_id), label)
         };
         let pod = WorkerPod {
             capabilities: caps,
@@ -587,7 +641,7 @@ impl KubernetesLauncher {
             pool,
             cluster: &self.config,
             server_url: &worker_server_url(&svc.conn.gradient_url)?,
-            worker_id: planned.worker_id,
+            worker_id,
             idle_timeout: svc.conn.idle_timeout,
             max_lifetime: svc.conn.max_lifetime,
             nix_config: capacity_nix_config(
@@ -597,20 +651,15 @@ impl KubernetesLauncher {
             ),
         }
         .capacity_manifest(profile);
-        launch.build_intent = Some(BuildLaunchIntent {
-            profile: profile.clone(),
-            startup_deadline: now
-                .checked_add(policy.startup_grace)
-                .context("startup deadline overflows")?,
-            kubernetes: Some(KubernetesLaunchSpec {
-                gradient_url: svc.gradient.base_url().clone(),
-                team: svc.conn.team.clone(),
-                team_id: svc.gradient.team_id(&svc.conn.team).await?,
-                api_url: self.client.api_url().clone(),
-                namespace: self.client.namespace().into(),
-                pod,
-            }),
+        intent.kubernetes = Some(KubernetesLaunchSpec {
+            gradient_url: svc.gradient.base_url().clone(),
+            team: svc.conn.team.clone(),
+            team_id: svc.gradient.team_id(&svc.conn.team).await?,
+            api_url: self.client.api_url().clone(),
+            namespace: self.client.namespace().into(),
+            pod,
         });
+        launch.build_intent = Some(intent);
         svc.state.insert_launch(&launch).await?;
         Ok(launch)
     }
