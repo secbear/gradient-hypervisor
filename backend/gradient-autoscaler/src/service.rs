@@ -1,9 +1,11 @@
+use crate::capacity::CapabilityProfile;
 use crate::config::Connection;
 use crate::gradient::GradientClient;
 use crate::kinds::{Kind, apply_learned};
 use crate::launcher::Launcher;
-use crate::state::State;
+use crate::state::{Launch, State};
 use std::sync::RwLock;
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, Notify};
 use url::Url;
 
@@ -20,6 +22,23 @@ pub struct ConnectionService {
 }
 
 impl ConnectionService {
+    pub(crate) fn starting_profile<'a>(
+        &self,
+        launch: &'a Launch,
+        now: OffsetDateTime,
+    ) -> Option<&'a CapabilityProfile> {
+        let profile = launch.starting_profile(now)?;
+        let spec = launch.build_intent.as_ref()?.kubernetes.as_ref()?;
+        (launch.connection == self.conn.name
+            && self
+                .conn
+                .worker_capabilities
+                .permits(profile.registration_capabilities())
+            && spec.gradient_url == *self.gradient.base_url()
+            && spec.team == self.conn.team)
+            .then_some(profile)
+    }
+
     pub fn ensure_mutations_allowed(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.conn.is_preview(),

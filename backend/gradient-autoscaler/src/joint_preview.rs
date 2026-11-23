@@ -47,7 +47,8 @@ async fn preview_joint_page(
         anyhow::bail!("joint capacity preview requires Kubernetes");
     };
     let open = svc.state.open_launches(&svc.conn.name).await?;
-    let (mut request, labels) = build_preview_request(svc, &open, OffsetDateTime::now_utc(), true)?;
+    let now = OffsetDateTime::now_utc();
+    let (mut request, labels) = build_preview_request(svc, &open, now, true)?;
     let mut bootstrap = BootstrapCapacityRequest::default();
     let mut extra_labels = Vec::new();
     for configured in &config.bootstrap_profiles {
@@ -90,6 +91,16 @@ async fn preview_joint_page(
                 registration: RegistrationCapabilities::from(caps),
             });
             extra_labels.push(label.clone());
+        }
+    }
+    for launch in &open {
+        if let Some(profile) = svc.starting_profile(launch, now)
+            && !profile.capabilities.build
+        {
+            bootstrap.tracked_profiles.push(BootstrapProfileRequest {
+                profile: profile.clone(),
+                registration: RegistrationCapabilities::from(profile.registration_capabilities()),
+            });
         }
     }
     request.bootstrap = Some(bootstrap);

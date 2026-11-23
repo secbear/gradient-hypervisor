@@ -6,7 +6,7 @@ use crate::capacity::{
 use crate::config::{BuildScalingMode, LauncherConfig};
 use crate::planner::{Limits, backed_off_labels};
 use crate::service::ConnectionService;
-use crate::state::{Launch, LaunchState, PreparedLaunchRole};
+use crate::state::Launch;
 use anyhow::{Context, ensure};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -120,28 +120,15 @@ pub(crate) fn build_preview_request(
         }
     }
     for launch in open {
-        if let Some(intent) = &launch.build_intent
-            && intent.role == PreparedLaunchRole::Build
-            && launch.cleanup_outcome.is_none()
-            && launch.registration_started
-            && launch.state < LaunchState::Connected
-            && launch.dispatched_at <= now
-            && intent.startup_deadline > now
-            && svc
-                .conn
-                .worker_capabilities
-                .permits(intent.profile.registration_capabilities())
-            && intent.kubernetes.as_ref().is_some_and(|spec| {
-                spec.gradient_url == *svc.gradient.base_url() && spec.team == svc.conn.team
-            })
+        if let Some(profile) = svc.starting_profile(launch, now)
+            && profile.capabilities.build
         {
             request.tracked_profiles.push(CapacityProfileRequest {
-                profile: intent.profile.clone(),
-                enable_build: intent.profile.capabilities.build,
-                enable_network: intent.profile.capabilities.network,
-                registration: explicit_registration.then(|| {
-                    RegistrationCapabilities::from(intent.profile.registration_capabilities())
-                }),
+                profile: profile.clone(),
+                enable_build: profile.capabilities.build,
+                enable_network: profile.capabilities.network,
+                registration: explicit_registration
+                    .then(|| RegistrationCapabilities::from(profile.registration_capabilities())),
             });
         }
     }

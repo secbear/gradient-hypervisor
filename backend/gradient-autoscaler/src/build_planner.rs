@@ -1,9 +1,10 @@
 use crate::capacity::{
-    BuildCapacityProfile, CapacityAssessment, CapacityAssessmentRequest, CapacityBuild,
-    MemoryAssumption, ProfileAssessment, RamFit, ResourceAssessment, parse_timestamp,
+    BuildCapacityProfile, CapabilityProfile, CapacityAssessment, CapacityAssessmentRequest,
+    CapacityBuild, MemoryAssumption, ProfileAssessment, RamFit, ResourceAssessment,
+    parse_timestamp,
 };
 use crate::planner::Limits;
-use crate::state::{Launch, LaunchState};
+use crate::state::Launch;
 use anyhow::ensure;
 use std::collections::{HashMap, HashSet};
 use time::{Duration, OffsetDateTime};
@@ -160,22 +161,14 @@ pub(crate) fn profile_fits_build(
 }
 
 pub(crate) fn starting_profile_is_eligible(
-    profile: &BuildCapacityProfile,
+    profile: &CapabilityProfile,
     connected: bool,
     context: &BuildPlanningContext<'_>,
 ) -> bool {
     !connected
         && context.open.iter().any(|launch| {
-            launch.worker_id == Some(profile.worker_id)
-                && launch.connection == context.connection
-                && launch.state.is_open()
-                && launch.cleanup_outcome.is_none()
-                && launch.state != LaunchState::Connected
-                && launch.registration_started
-                && context.now >= launch.dispatched_at
-                && launch.build_intent.as_ref().is_some_and(|intent| {
-                    intent.profile == *profile && context.now < intent.startup_deadline
-                })
+            launch.connection == context.connection
+                && launch.starting_profile(context.now) == Some(profile)
         })
 }
 

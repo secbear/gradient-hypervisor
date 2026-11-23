@@ -6,6 +6,7 @@ use crate::build_planner::{
 use crate::capacity::{CapacityAssessment, CapacityAssessmentRequest};
 use anyhow::ensure;
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub struct PlannedCapabilityWorker {
 pub struct JointPlan {
     pub build: BuildPlan,
     pub capability_workers: Vec<PlannedCapabilityWorker>,
+    /// Role-only workers credited for uncovered capability demand.
+    pub credited_starting_capability_workers: Vec<Uuid>,
     pub deferred_capabilities: Vec<usize>,
     pub bootstrap_complete: bool,
 }
@@ -65,12 +68,11 @@ pub fn plan_joint_capacity(
             } else {
                 &intended_bootstrap.tracked_profiles[index - request.tracked_profiles.len()].profile
             };
-            // A role-only launch has no saved intent today. Unknown launches earn no credit.
-            intended.capabilities.build
-                && worker.profile == *intended
+            worker.profile == *intended
                 && starting_profile_is_eligible(intended, worker.connected, &context)
         })
         .collect::<Vec<_>>();
+    let mut used_starting = HashSet::new();
     let mut covered = bootstrap
         .demands
         .iter()
@@ -80,9 +82,22 @@ pub fn plan_joint_capacity(
                     .tracked_workers
                     .iter()
                     .zip(&starting)
-                    .any(|(compatible, eligible)| *compatible && *eligible)
+                    .enumerate()
+                    .any(|(index, (compatible, eligible))| {
+                        let covered = *compatible && *eligible;
+                        if covered && !bootstrap.tracked_workers[index].profile.capabilities.build {
+                            used_starting.insert(index);
+                        }
+                        covered
+                    })
         })
         .collect::<Vec<_>>();
+    let mut used_starting = used_starting.into_iter().collect::<Vec<_>>();
+    used_starting.sort_unstable();
+    result.credited_starting_capability_workers = used_starting
+        .into_iter()
+        .map(|index| bootstrap.tracked_workers[index].profile.worker_id)
+        .collect();
     let earliest_unmet_build =
         if !capacity.server_draining && covered.iter().any(|covered| !covered) {
             let no_growth_policy = BuildScalingPolicy {

@@ -4,7 +4,7 @@ use gradient_autoscaler::build_planner::{
 use gradient_autoscaler::capacity::*;
 use gradient_autoscaler::joint_planner::{JointPlan, plan_joint_capacity};
 use gradient_autoscaler::planner::Limits;
-use gradient_autoscaler::state::{BuildLaunchIntent, Launch, LaunchState};
+use gradient_autoscaler::state::{BuildLaunchIntent, Launch, LaunchState, PreparedLaunchRole};
 use std::collections::HashSet;
 use time::Duration;
 use uuid::Uuid;
@@ -280,6 +280,235 @@ impl Case {
         });
         launch.registration_started = true;
         self.open.push(launch);
+    }
+
+    fn starting_role(&mut self, eval: bool, network: bool, age: i64) {
+        let name = format!(
+            "starting-role-{}",
+            self.request
+                .bootstrap
+                .as_ref()
+                .unwrap()
+                .tracked_profiles
+                .len()
+        );
+        let tracked = role_only(&name, eval, network);
+        self.request
+            .bootstrap
+            .as_mut()
+            .unwrap()
+            .tracked_profiles
+            .push(tracked.clone());
+        self.bootstrap()
+            .tracked_workers
+            .push(BootstrapTrackedWorker {
+                profile: tracked.profile.clone(),
+                connected: false,
+                build_tracked_index: None,
+            });
+        for demand in &mut self.bootstrap().demands {
+            demand.tracked_workers.push(true);
+        }
+        let mut launch = Launch::new("ops", &name, "roles");
+        launch.worker_id = Some(tracked.profile.worker_id);
+        launch.dispatched_at = parse_timestamp(CAPTURED).unwrap() - Duration::seconds(age);
+        launch.registration_started = true;
+        launch.build_intent = Some(BuildLaunchIntent {
+            role: PreparedLaunchRole::Capability,
+            profile: tracked.profile,
+            startup_deadline: launch.dispatched_at + self.policy.startup_grace,
+            kubernetes: None,
+        });
+        self.open.push(launch);
+    }
+}
+
+#[test]
+fn fresh_role_only_intents_cover_native_role_demands_without_build_capacity() {
+    for (eval, network) in [(true, false), (false, true), (true, true)] {
+        let mut case = Case::new(
+            vec![builder("builder", 4_000, 1, false)],
+            vec![role_only("roles", eval, network)],
+            1,
+            1_000,
+        );
+        if eval {
+            case.demand(BootstrapDemandKind::Evaluation, vec![false, true]);
+        }
+        if network {
+            for kind in [
+                BootstrapDemandKind::Download,
+                BootstrapDemandKind::Substitution,
+                BootstrapDemandKind::InputFetch,
+            ] {
+                case.demand(kind, vec![false, true]);
+            }
+        }
+        case.starting_role(eval, network, 30);
+        case.limits.max_launches = 1;
+        let before = case.open.clone();
+        let plan = case.plan();
+        assert_eq!(
+            plan.credited_starting_capability_workers,
+            vec![case.open[0].worker_id.unwrap()]
+        );
+        assert!(plan.deferred_capabilities.is_empty());
+        assert!(plan.capability_workers.is_empty());
+        assert!(plan.build.credited_starting_workers.is_empty());
+        assert!(plan.build.proposed_workers.is_empty());
+        assert_eq!(plan.build.deferred_builds.len(), 1);
+        assert_eq!(
+            plan.build.deferred_builds[0].reason,
+            BuildWaitReason::LaunchLimit
+        );
+        assert_eq!(case.open, before);
+    }
+}
+
+#[test]
+fn role_only_startup_credit_requires_the_saved_profile_and_original_registered_lease() {
+    for state in [
+        "fresh",
+        "expired",
+        "unregistered",
+        "cleaning",
+        "connected",
+        "known_connected",
+        "future",
+        "identity",
+        "profile",
+        "role",
+        "narrowed",
+        "unknown",
+    ] {
+        let mut case = Case::new(vec![], vec![role_only("roles", true, true)], 0, 1_000);
+        case.demand(BootstrapDemandKind::Evaluation, vec![true]);
+        case.demand(BootstrapDemandKind::InputFetch, vec![true]);
+        case.starting_role(true, true, 30);
+        case.policy.max_new_workers = 0;
+        let now = case.context().now;
+        let launch = &mut case.open[0];
+        match state {
+            "fresh" => {}
+            "expired" => {
+                launch.build_intent.as_mut().unwrap().startup_deadline = now;
+                case.policy.startup_grace = Duration::hours(1);
+            }
+            "unregistered" => launch.registration_started = false,
+            "cleaning" => launch.cleanup_outcome = Some(LaunchState::Failed),
+            "connected" => case.bootstrap().tracked_workers[0].connected = true,
+            "known_connected" => launch.state = LaunchState::Connected,
+            "future" => {
+                launch.dispatched_at = now + Duration::seconds(1);
+                launch.build_intent.as_mut().unwrap().startup_deadline =
+                    launch.dispatched_at + Duration::seconds(120);
+            }
+            "identity" => launch.worker_id = Some(Uuid::new_v4()),
+            "profile" => launch
+                .build_intent
+                .as_mut()
+                .unwrap()
+                .profile
+                .resources
+                .system_features
+                .push("kvm".into()),
+            "role" => launch.build_intent.as_mut().unwrap().role = PreparedLaunchRole::Build,
+            "narrowed" => {
+                case.bootstrap().tracked_workers[0]
+                    .profile
+                    .capabilities
+                    .network = false
+            }
+            "unknown" => launch.build_intent = None,
+            _ => unreachable!(),
+        }
+        let before = case.open.clone();
+        let plan = case.plan();
+        assert_eq!(
+            plan.credited_starting_capability_workers.len(),
+            usize::from(state == "fresh"),
+            "{state}"
+        );
+        assert_eq!(
+            plan.deferred_capabilities.is_empty(),
+            state == "fresh",
+            "{state}"
+        );
+        assert!(plan.capability_workers.is_empty(), "{state}");
+        assert!(plan.build.credited_starting_workers.is_empty(), "{state}");
+        assert_eq!(case.open, before, "{state}");
+    }
+}
+
+#[test]
+fn mixed_starting_workers_keep_role_and_build_budgets_separate() {
+    let mut case = Case::new(
+        vec![builder("builder", 4_000, 1, false)],
+        vec![role_only("roles", true, true)],
+        3,
+        1_000,
+    );
+    case.demand(BootstrapDemandKind::Evaluation, vec![false, true]);
+    case.demand(BootstrapDemandKind::InputFetch, vec![false, true]);
+    case.starting(false, 30);
+    for demand in &mut case.bootstrap().demands {
+        demand.tracked_workers[0] = false;
+    }
+    case.starting_role(true, true, 30);
+    case.policy.max_new_workers = 0;
+    let plan = case.plan();
+    assert_eq!(
+        plan.build.credited_starting_workers,
+        vec![case.open[0].worker_id.unwrap()]
+    );
+    assert_eq!(
+        plan.credited_starting_capability_workers,
+        vec![case.open[1].worker_id.unwrap()]
+    );
+    assert_eq!(plan.build.deferred_builds.len(), 1);
+    assert!(plan.deferred_capabilities.is_empty());
+    assert!(plan.capability_workers.is_empty());
+    assert!(plan.build.proposed_workers.is_empty());
+}
+
+#[test]
+fn starting_role_workers_do_not_override_native_fit_rows() {
+    let mut case = Case::new(vec![], vec![role_only("roles", true, true)], 0, 1_000);
+    case.demand(BootstrapDemandKind::Evaluation, vec![true]);
+    case.demand(BootstrapDemandKind::InputFetch, vec![true]);
+    case.starting_role(true, true, 30);
+    case.policy.max_new_workers = 0;
+    for demand in &mut case.bootstrap().demands {
+        demand.tracked_workers[0] = false;
+    }
+    let plan = case.plan();
+    assert!(plan.credited_starting_capability_workers.is_empty());
+    assert_eq!(plan.deferred_capabilities, [0, 1]);
+    assert!(plan.capability_workers.is_empty());
+}
+
+#[test]
+fn role_startup_credit_counts_each_used_worker_once_and_skips_available_demand() {
+    for available in [false, true] {
+        let mut case = Case::new(vec![], vec![role_only("roles", true, true)], 0, 1_000);
+        case.demand(BootstrapDemandKind::Evaluation, vec![true]);
+        case.demand(BootstrapDemandKind::InputFetch, vec![true]);
+        case.starting_role(true, true, 30);
+        case.starting_role(true, true, 30);
+        for demand in &mut case.bootstrap().demands {
+            demand.available = available;
+        }
+        let plan = case.plan();
+        assert!(plan.deferred_capabilities.is_empty());
+        assert!(plan.capability_workers.is_empty());
+        assert_eq!(
+            plan.credited_starting_capability_workers,
+            if available {
+                vec![]
+            } else {
+                vec![case.open[0].worker_id.unwrap()]
+            }
+        );
     }
 }
 

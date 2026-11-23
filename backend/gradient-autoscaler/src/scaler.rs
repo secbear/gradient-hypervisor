@@ -16,6 +16,7 @@ pub async fn scale(svc: &Arc<ConnectionService>) -> anyhow::Result<()> {
             deferred_build = preview.plan.build.deferred_builds.len(),
             deferred_capability = preview.plan.deferred_capabilities.len(),
             starting = preview.plan.build.credited_starting_workers.len(),
+            starting_capability = preview.plan.credited_starting_capability_workers.len(),
             draining = preview.plan.build.server_draining,
             truncated = preview.plan.build.builds_truncated,
             bootstrap_complete = preview.plan.bootstrap_complete,

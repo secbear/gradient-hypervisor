@@ -1,4 +1,4 @@
-use crate::capacity::BuildCapacityProfile;
+use crate::capacity::{BuildCapacityProfile, CapabilityProfile};
 use crate::kinds::Profile;
 use crate::kubernetes::KubernetesLaunchSpec;
 use anyhow::{Context, bail, ensure};
@@ -168,6 +168,23 @@ impl Launch {
             secret_uid: None,
             pod_uid: None,
         }
+    }
+
+    pub(crate) fn starting_profile(&self, now: OffsetDateTime) -> Option<&CapabilityProfile> {
+        let intent = self.build_intent.as_ref()?;
+        let role = if intent.profile.capabilities.build {
+            PreparedLaunchRole::Build
+        } else {
+            PreparedLaunchRole::Capability
+        };
+        (intent.role == role
+            && self.worker_id == Some(intent.profile.worker_id)
+            && self.cleanup_outcome.is_none()
+            && self.registration_started
+            && self.state < LaunchState::Connected
+            && self.dispatched_at <= now
+            && now < intent.startup_deadline)
+            .then_some(&intent.profile)
     }
 
     fn from_row(row: &SqliteRow) -> anyhow::Result<Launch> {
