@@ -92,10 +92,10 @@ async fn dispatch_errors_on_204_or_4xx() {
 }
 
 #[tokio::test]
-async fn register_team_worker_sends_uuid_and_display_name() {
+async fn register_team_worker_uses_server_generated_identity() {
     let worker_id = Uuid::new_v4();
     let team_id = Uuid::new_v4();
-    for (capabilities, expected) in [
+    for (capabilities, mut expected) in [
         (
             None,
             json!({
@@ -124,17 +124,21 @@ async fn register_team_worker_sends_uuid_and_display_name() {
         ),
     ] {
         let server = MockServer::start().await;
+        expected["display_name"] = json!("gha-4242-1");
         Mock::given(method("POST"))
             .and(path("/api/v1/teams/ops/workers"))
             .and(header("Authorization", "Bearer GRADkey"))
-            .and(body_partial_json(json!({
-                "worker_id": worker_id.to_string(),
-                "display_name": "gha-4242-1",
-            })))
-            .and(body_partial_json(expected))
+            .and(body_json(expected))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "error": false,
-                "message": { "team": team_id, "token": "secret-token" }
+                "message": {
+                    "id": worker_id,
+                    "name": "gha-4242-1",
+                    "url": "https://gradient.example.com/team/ops/workers",
+                    "peer_id": team_id,
+                    "token": "secret-token",
+                    "nixos_configuration": "services.gradient.worker.enable = true;"
+                }
             })))
             .expect(1)
             .mount(&server)
@@ -144,23 +148,41 @@ async fn register_team_worker_sends_uuid_and_display_name() {
         let registered = match capabilities {
             Some(capabilities) => {
                 client
-                    .register_team_worker_with_capabilities(
-                        "ops",
-                        worker_id,
-                        "gha-4242-1",
-                        capabilities,
-                    )
+                    .register_team_worker_with_capabilities("ops", "gha-4242-1", capabilities)
                     .await
             }
-            None => {
-                client
-                    .register_team_worker("ops", worker_id, "gha-4242-1")
-                    .await
-            }
+            None => client.register_team_worker("ops", "gha-4242-1").await,
         }
         .unwrap();
+        assert_eq!(registered.worker_id, worker_id);
         assert_eq!(registered.team, team_id);
         assert_eq!(registered.token, "secret-token");
+    }
+}
+
+#[tokio::test]
+async fn registration_requires_the_server_identity_peer_and_token() {
+    for message in [
+        json!({"team": Uuid::new_v4(), "token": "secret-token"}),
+        json!({"id": "invalid", "peer_id": Uuid::new_v4(), "token": "secret-token"}),
+        json!({"id": Uuid::new_v4(), "peer_id": "invalid", "token": "secret-token"}),
+        json!({"id": Uuid::new_v4(), "peer_id": Uuid::new_v4(), "token": null}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/teams/ops/workers"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": false, "message": message
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            gradient(&server)
+                .register_team_worker("ops", "Builder")
+                .await
+                .is_err()
+        );
     }
 }
 

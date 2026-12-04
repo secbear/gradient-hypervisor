@@ -46,6 +46,12 @@ async fn reconcile(svc: &ConnectionService) -> anyhow::Result<()> {
     }
 
     for launch in svc.state.open_launches(&svc.conn.name).await? {
+        if launch.cleanup_outcome.is_some() {
+            if let Err(error) = finish_launch(svc, &launch).await {
+                tracing::warn!(connection = %svc.conn.name, external_id = %launch.external_id, "retrying launch cleanup: {error:#}");
+            }
+            continue;
+        }
         let progress = match svc.launcher.progress(&launch).await {
             Ok(progress) => progress,
             Err(error) => {

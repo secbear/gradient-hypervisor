@@ -21,6 +21,7 @@ use wiremock::{Mock, MockServer, Request as Received, ResponseTemplate};
 
 const PODS: &str = "/api/v1/namespaces/ci/pods";
 const SECRETS: &str = "/api/v1/namespaces/ci/secrets";
+const WORKER_ID: Uuid = Uuid::from_u128(7);
 
 fn envelope(message: Value) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({ "error": false, "message": message }))
@@ -129,7 +130,7 @@ async fn scale_starts_a_pod_whose_secret_holds_the_registered_token() {
     )
     .await;
     let team = Uuid::from_u128(5);
-    let registered = envelope(json!({ "team": team, "token": "worker-token" }));
+    let registered = envelope(json!({ "id": WORKER_ID, "peer_id": team, "token": "worker-token" }));
     mount(
         &server,
         "POST",
@@ -165,8 +166,10 @@ async fn scale_starts_a_pod_whose_secret_holds_the_registered_token() {
     assert!(!launch.swapped);
 
     let registration = json_of(&received(&server, "POST", "/api/v1/teams/ops/workers").await[0]);
-    let worker_id = registration["worker_id"].as_str().unwrap();
-    assert_eq!(launch.worker_id.unwrap().to_string(), worker_id);
+    let worker_id = WORKER_ID.to_string();
+    assert_eq!(launch.worker_id, Some(WORKER_ID));
+    assert!(registration.get("worker_id").is_none());
+    assert!(registration.get("token").is_none());
     assert_eq!(registration["enable_build"], true);
     assert_eq!(registration["enable_network"], true);
     assert_eq!(registration["enable_eval"], false);
@@ -230,7 +233,8 @@ async fn rejected_pod_unregisters_its_worker_and_records_no_launch() {
         json!([{ "architecture": "aarch64-linux", "required_features": [], "build_count": 1 }]),
     )
     .await;
-    let registered = envelope(json!({ "team": Uuid::nil(), "token": "worker-token" }));
+    let registered =
+        envelope(json!({ "id": WORKER_ID, "peer_id": Uuid::nil(), "token": "worker-token" }));
     mount(
         &server,
         "POST",
@@ -249,9 +253,7 @@ async fn rejected_pod_unregisters_its_worker_and_records_no_launch() {
     )
     .await;
     Mock::given(method("DELETE"))
-        .and(wiremock::matchers::path_regex(
-            "^/api/v1/teams/ops/workers/.+",
-        ))
+        .and(path(format!("/api/v1/teams/ops/workers/{WORKER_ID}")))
         .respond_with(envelope(json!("deleted")))
         .expect(1)
         .mount(&server)
@@ -268,6 +270,292 @@ async fn rejected_pod_unregisters_its_worker_and_records_no_launch() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn rejected_pod_releases_registration_after_temporary_sqlite_contention() {
+    use sqlx::Connection as _;
+
+    let server = MockServer::start().await;
+    let mut fixture = common::kubernetes_service(&server.uri()).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let state = gradient_autoscaler::state::State::open(file.path())
+        .await
+        .unwrap();
+    Arc::get_mut(&mut fixture.svc).unwrap().state = state;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file.path());
+    let blocker = Arc::new(tokio::sync::Mutex::new(
+        sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap(),
+    ));
+    let (published, mut publications) = tokio::sync::mpsc::channel(1);
+    let removals = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let api = axum::Router::new()
+        .route(
+            PODS,
+            axum::routing::post({
+                let blocker = blocker.clone();
+                move |axum::Json(manifest): axum::Json<Value>| async move {
+                    sqlx::query("BEGIN EXCLUSIVE")
+                        .execute(&mut *blocker.lock().await)
+                        .await
+                        .unwrap();
+                    let launch_id: Uuid =
+                        manifest["metadata"]["labels"]["gradient.wavelens.io/launch"]
+                            .as_str()
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                    published.send(launch_id).await.unwrap();
+                    StatusCode::FORBIDDEN
+                }
+            }),
+        )
+        .route(
+            &format!("{PODS}/{{pod}}"),
+            axum::routing::delete({
+                let removals = removals.clone();
+                move |axum::extract::Path(pod): axum::extract::Path<String>| async move {
+                    removals.lock().unwrap().push(pod);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let api_server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let config = common::kubernetes();
+    let mut token = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut token, b"service-account-token").unwrap();
+    Arc::get_mut(&mut fixture.svc).unwrap().launcher =
+        gradient_autoscaler::launcher::Launcher::Kubernetes(
+            gradient_autoscaler::kubernetes::KubernetesLauncher::new(
+                config,
+                KubernetesClient::with_api_url(api_url, token.path().to_owned(), "ci"),
+            ),
+        );
+    demand(
+        &server,
+        json!([{ "architecture": "aarch64-linux", "required_features": [], "build_count": 1 }]),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/api/v1/teams/ops/workers",
+        envelope(json!({ "id": WORKER_ID, "peer_id": Uuid::nil(), "token": "worker-token" })),
+        Some(1),
+    )
+    .await;
+    mount(
+        &server,
+        "DELETE",
+        &format!("/api/v1/teams/ops/workers/{WORKER_ID}"),
+        envelope(json!("deleted")),
+        Some(1),
+    )
+    .await;
+
+    let svc = fixture.svc.clone();
+    let mut scaling = tokio::spawn(async move { scale(&svc).await });
+    let deadline = std::time::Duration::from_secs(10);
+    let launch_id = tokio::time::timeout(deadline, async {
+        tokio::select! {
+            launch_id = publications.recv() => launch_id.expect("Pod handler sent the launch ID"),
+            result = &mut scaling => panic!("scaling ended before Pod publication: {result:?}"),
+        }
+    })
+    .await
+    .expect("Pod publication reached the SQLite lock");
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    sqlx::query("COMMIT")
+        .execute(&mut *blocker.lock().await)
+        .await
+        .unwrap();
+    tokio::time::timeout(deadline, scaling)
+        .await
+        .expect("cleanup finished after the lock was released")
+        .unwrap()
+        .unwrap();
+    api_server.abort();
+
+    let stored = fixture
+        .svc
+        .state
+        .launch("ops", launch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, LaunchState::Failed);
+    assert_eq!(stored.worker_id, Some(WORKER_ID));
+    assert!(!stored.registration_pending);
+    assert!(
+        fixture
+            .svc
+            .state
+            .open_launches("ops")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(*removals.lock().unwrap(), [stored.external_id]);
+}
+
+#[tokio::test]
+async fn registration_refuses_a_closed_launch_before_creating_a_worker() {
+    let server = MockServer::start().await;
+    let fixture = common::kubernetes_service(&server.uri()).await;
+    let svc = &fixture.svc;
+    let launch = Launch::new("ops", "expired", "x86");
+    svc.state.insert_launch(&launch).await.unwrap();
+    svc.state
+        .close_launch(launch.id, LaunchState::Failed)
+        .await
+        .unwrap();
+
+    assert!(
+        gradient_autoscaler::events::register_worker(
+            &svc.state,
+            &svc.conn,
+            &svc.gradient,
+            &launch,
+            "Builder",
+        )
+        .await
+        .is_err()
+    );
+    let stored = svc.state.launch("ops", launch.id).await.unwrap().unwrap();
+    assert_eq!(stored.worker_id, None);
+    assert_eq!(stored.state, LaunchState::Failed);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_registration_cleanup_retains_the_issued_worker_for_retry() {
+    let server = MockServer::start().await;
+    let fixture = common::kubernetes_service(&server.uri()).await;
+    let svc = &fixture.svc;
+    let launch = Launch::new("ops", "cleanup", "x86");
+    svc.state.insert_launch(&launch).await.unwrap();
+    assert!(svc.state.begin_registration(&launch).await.unwrap());
+    svc.state
+        .fail_registration(&launch, WORKER_ID)
+        .await
+        .unwrap();
+    let worker_path = format!("/api/v1/teams/ops/workers/{WORKER_ID}");
+    mount(
+        &server,
+        "DELETE",
+        &worker_path,
+        ResponseTemplate::new(500),
+        Some(1),
+    )
+    .await;
+    assert!(
+        gradient_autoscaler::events::finish_launch(svc, &launch)
+            .await
+            .is_err()
+    );
+    let current = svc.state.launch("ops", launch.id).await.unwrap().unwrap();
+    assert_eq!(current.worker_id, Some(WORKER_ID));
+    assert_eq!(current.cleanup_outcome, Some(LaunchState::Failed));
+    assert!(current.state.is_open());
+    assert_eq!(svc.state.open_launches("ops").await.unwrap().len(), 1);
+    server.reset().await;
+    mount(
+        &server,
+        "DELETE",
+        &worker_path,
+        envelope(json!("deleted")),
+        Some(1),
+    )
+    .await;
+    mount(
+        &server,
+        "DELETE",
+        &format!("{PODS}/{}", launch.external_id),
+        ResponseTemplate::new(200),
+        Some(1),
+    )
+    .await;
+    gradient_autoscaler::events::finish_launch(svc, &launch)
+        .await
+        .unwrap();
+    assert!(svc.state.open_launches("ops").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn registration_rejection_releases_the_claim_but_an_ambiguous_failure_does_not() {
+    for (status, pending) in [(403, false), (500, true)] {
+        let server = MockServer::start().await;
+        let fixture = common::kubernetes_service(&server.uri()).await;
+        let svc = &fixture.svc;
+        let launch = Launch::new("ops", "registration", "x86");
+        svc.state.insert_launch(&launch).await.unwrap();
+        mount(
+            &server,
+            "POST",
+            "/api/v1/teams/ops/workers",
+            ResponseTemplate::new(status),
+            Some(1),
+        )
+        .await;
+        assert!(
+            gradient_autoscaler::events::register_worker(
+                &svc.state,
+                &svc.conn,
+                &svc.gradient,
+                &launch,
+                "Builder"
+            )
+            .await
+            .is_err()
+        );
+        let current = svc.state.launch("ops", launch.id).await.unwrap().unwrap();
+        assert_eq!(current.registration_pending, pending);
+        assert_eq!(current.worker_id, None);
+        if pending {
+            assert!(
+                gradient_autoscaler::events::register_worker(
+                    &svc.state,
+                    &svc.conn,
+                    &svc.gradient,
+                    &launch,
+                    "Builder"
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                !svc.state
+                    .begin_cleanup(&current, LaunchState::Failed)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn registration_refuses_a_foreign_connection_before_creating_a_worker() {
+    let server = MockServer::start().await;
+    let fixture = common::kubernetes_service(&server.uri()).await;
+    let svc = &fixture.svc;
+    let launch = Launch::new("other", "foreign", "x86");
+    svc.state.insert_launch(&launch).await.unwrap();
+    assert!(
+        gradient_autoscaler::events::register_worker(
+            &svc.state,
+            &svc.conn,
+            &svc.gradient,
+            &launch,
+            "Builder",
+        )
+        .await
+        .is_err()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

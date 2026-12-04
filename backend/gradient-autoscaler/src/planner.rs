@@ -117,6 +117,7 @@ impl<'a> Planner<'a> {
     fn cover_build(&mut self, system: &str, features: &[String]) {
         let covering_open = (0..self.open.len()).find(|&i| {
             !self.used[i]
+                && self.open[i].cleanup_outcome.is_none()
                 && self
                     .kind(&self.open[i].label)
                     .and_then(|kind| kind.profile.as_ref())
@@ -147,7 +148,7 @@ impl<'a> Planner<'a> {
             if let Some(i) = self
                 .open
                 .iter()
-                .position(|launch| launch.label == kind.label)
+                .position(|launch| launch.label == kind.label && launch.cleanup_outcome.is_none())
             {
                 self.used[i] = true;
                 return true;
@@ -164,8 +165,9 @@ impl<'a> Planner<'a> {
             kind.and_then(|k| k.profile.as_ref())
                 .is_some_and(|p| p.runs_linux())
         };
-        if let Some(i) = (0..self.open.len()).find(|&i| runs_linux(self.kind(&self.open[i].label)))
-        {
+        if let Some(i) = (0..self.open.len()).find(|&i| {
+            self.open[i].cleanup_outcome.is_none() && runs_linux(self.kind(&self.open[i].label))
+        }) {
             self.used[i] = true;
             return;
         }
@@ -204,7 +206,11 @@ impl<'a> Planner<'a> {
 
     fn cancel_unneeded(&mut self) {
         for (launch, used) in self.open.iter().zip(&self.used) {
-            if !used && !launch.swapped && launch.state.is_waiting_for_runner() {
+            if !used
+                && !launch.swapped
+                && launch.cleanup_outcome.is_none()
+                && launch.state.is_waiting_for_runner()
+            {
                 self.plan.cancel.push(launch.id);
             }
         }
@@ -280,6 +286,71 @@ mod tests {
             &no_backoff(),
         );
         assert_eq!(plan, Plan::default());
+    }
+
+    #[test]
+    fn cleanup_launches_reserve_limits_without_supplying_capacity() {
+        let mut closing = open("ubuntu-latest", 1, LaunchState::Queued);
+        closing.cleanup_outcome = Some(LaunchState::Cancelled);
+        for demand in [
+            builds(&[("x86_64-linux", &[])]),
+            TeamDemand {
+                eval: 1,
+                ..Default::default()
+            },
+            TeamDemand {
+                network: 1,
+                ..Default::default()
+            },
+        ] {
+            let available = plan(
+                &demand,
+                &[closing.clone()],
+                &standard_kinds(),
+                &limits(),
+                &no_backoff(),
+            );
+            assert_eq!(available.launch.len(), 1);
+            assert!(available.cancel.is_empty());
+            let mut full = limits();
+            full.max_launches = 1;
+            assert!(
+                plan(
+                    &demand,
+                    &[closing.clone()],
+                    &standard_kinds(),
+                    &full,
+                    &no_backoff()
+                )
+                .launch
+                .is_empty()
+            );
+        }
+        let mut per_kind = limits();
+        per_kind.max_launches_per_kind = 1;
+        assert!(
+            plan(
+                &builds(&[("x86_64-linux", &[])]),
+                &[closing.clone()],
+                &standard_kinds(),
+                &per_kind,
+                &no_backoff()
+            )
+            .launch
+            .is_empty()
+        );
+        let mut unknown = standard_kinds();
+        for kind in &mut unknown {
+            kind.profile = None;
+        }
+        let trial = plan(
+            &builds(&[("x86_64-linux", &["hsm"])]),
+            &[closing],
+            &unknown,
+            &limits(),
+            &no_backoff(),
+        );
+        assert_eq!(trial.launch, ["ubuntu-24.04-arm"]);
     }
 
     #[test]

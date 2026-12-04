@@ -15,6 +15,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PRIVATE_KEY: &str = include_str!("data/oidc-key.pem");
 const JWKS: &str = include_str!("data/oidc-jwks.json");
+const WORKER_ID: Uuid = Uuid::from_u128(7);
 
 struct Fixture {
     issuer: MockServer,
@@ -44,7 +45,7 @@ async fn fixture() -> Fixture {
         .and(path("/api/v1/teams/ops/workers"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "error": false,
-            "message": { "team": Uuid::nil(), "token": "worker-token" }
+            "message": { "id": WORKER_ID, "peer_id": Uuid::nil(), "token": "worker-token" }
         })))
         .expect(1)
         .mount(&gradient)
@@ -150,6 +151,7 @@ async fn valid_token_swaps_once() {
     .unwrap();
     assert_eq!(response.token, "worker-token");
     assert_eq!(response.team, Uuid::nil());
+    assert_eq!(response.worker_id, WORKER_ID);
     assert!(response.server_url.ends_with("/proto") && response.server_url.starts_with("ws://"));
 
     let stored = fixture
@@ -162,7 +164,8 @@ async fn valid_token_swaps_once() {
 
     let registration = &fixture.gradient.received_requests().await.unwrap()[0];
     let body: Value = serde_json::from_slice(&registration.body).unwrap();
-    assert_eq!(body["worker_id"], response.worker_id.to_string());
+    assert!(body.get("worker_id").is_none());
+    assert!(body.get("token").is_none());
     assert_eq!(body["display_name"], "gha-4242-1");
     assert_eq!(body["enable_build"], true);
     assert_eq!(body["enable_network"], true);

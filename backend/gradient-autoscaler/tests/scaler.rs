@@ -73,6 +73,14 @@ async fn scale_dispatches_and_records_the_launch() {
 async fn scale_cancels_queued_run_once_demand_is_gone() {
     let server = MockServer::start().await;
     demand(&server, json!([])).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/runners/actions/runs/55"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 55, "status": "queued", "conclusion": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/repos/acme/runners/actions/runs/55/cancel"))
         .respond_with(ResponseTemplate::new(202))

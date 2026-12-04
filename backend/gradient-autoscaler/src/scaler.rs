@@ -1,4 +1,4 @@
-use crate::events::delete_worker;
+use crate::events::finish_launch;
 use crate::kinds::Kind;
 use crate::planner::{Limits, backed_off_labels, plan};
 use crate::service::ConnectionService;
@@ -46,7 +46,7 @@ pub async fn scale(svc: &Arc<ConnectionService>) -> anyhow::Result<()> {
 }
 
 async fn cancel(svc: &ConnectionService, launch: &Launch) {
-    match svc.state.claim_cancel(launch.id).await {
+    match svc.state.claim_cancel(launch).await {
         Ok(true) => {}
         Ok(false) => return,
         Err(error) => {
@@ -55,10 +55,7 @@ async fn cancel(svc: &ConnectionService, launch: &Launch) {
         }
     }
 
-    let result = match svc.launcher.cancel(launch).await {
-        Ok(()) => delete_worker(svc, launch).await,
-        Err(error) => Err(error),
-    };
+    let result = finish_launch(svc, launch).await;
     match result {
         Ok(()) => {
             tracing::info!(connection = %svc.conn.name, external_id = %launch.external_id, "cancelled unneeded launch")

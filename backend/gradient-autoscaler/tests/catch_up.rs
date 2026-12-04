@@ -209,6 +209,54 @@ async fn setup_leaves_user_owned_workflow_alone() {
 }
 
 #[tokio::test]
+async fn cancellation_cleanup_finishes_after_the_run_ends() {
+    for ended in [true, false] {
+        let server = MockServer::start().await;
+        let svc = service(&server).await;
+        let launch = Launch::new("ops", "7", "ubuntu-latest");
+        svc.state.insert_launch(&launch).await.unwrap();
+        assert!(svc.state.claim_cancel(&launch).await.unwrap());
+        let run = "/repos/acme/runners/actions/runs/7";
+        let cancel = "/repos/acme/runners/actions/runs/7/cancel";
+        mount(
+            &server,
+            "GET",
+            run,
+            ok(json!({"id": 7, "status": "in_progress"})),
+            Some(1),
+        )
+        .await;
+        mount(&server, "POST", cancel, ResponseTemplate::new(500), Some(1)).await;
+        assert!(
+            gradient_autoscaler::events::finish_launch(&svc, &launch)
+                .await
+                .is_err()
+        );
+        let pending = svc.state.launch("ops", launch.id).await.unwrap().unwrap();
+        assert!(pending.state.is_open());
+        assert_eq!(pending.cleanup_outcome, Some(LaunchState::Cancelled));
+        server.reset().await;
+        let response = if ended {
+            ok(json!({"id": 7, "status": "completed"}))
+        } else {
+            ResponseTemplate::new(404)
+        };
+        mount(&server, "GET", run, response, Some(1)).await;
+        mount(&server, "POST", cancel, ResponseTemplate::new(409), Some(0)).await;
+        catch_up(&svc).await;
+        assert_eq!(
+            svc.state
+                .launch("ops", launch.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LaunchState::Cancelled
+        );
+    }
+}
+
+#[tokio::test]
 async fn catch_up_closes_launch_missed_by_webhook() {
     let server = MockServer::start().await;
     mount(
@@ -234,9 +282,12 @@ async fn catch_up_closes_launch_missed_by_webhook() {
     }
     let worker = Uuid::new_v4();
     let offline_worker = Uuid::new_v4();
-    svc.state.mark_swapped(finished.id, worker).await.unwrap();
     svc.state
-        .mark_swapped(swapped_but_offline.id, offline_worker)
+        .mark_swapped(finished.id, Some(worker))
+        .await
+        .unwrap();
+    svc.state
+        .mark_swapped(swapped_but_offline.id, Some(offline_worker))
         .await
         .unwrap();
     let team_workers = json!([

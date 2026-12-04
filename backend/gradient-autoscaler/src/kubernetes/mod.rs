@@ -108,7 +108,6 @@ impl KubernetesLauncher {
         let launch_id = Uuid::new_v4();
         let launch = Launch {
             id: launch_id,
-            worker_id: Some(Uuid::new_v4()),
             ..Launch::new(&svc.conn.name, &pod_name(launch_id), &kind.label)
         };
         svc.state.insert_launch(&launch).await?;
@@ -130,22 +129,20 @@ impl KubernetesLauncher {
         launch: &Launch,
         pool: &Pool,
     ) -> anyhow::Result<()> {
-        let worker_id = launch.worker_id.unwrap_or_default();
         let display_name = format!(
             "k8s-{}-{}",
             launch.label,
             &launch.id.simple().to_string()[..8]
         );
-        let registered = svc
-            .gradient
-            .register_team_worker_with_capabilities(
-                &svc.conn.team,
-                worker_id,
-                &display_name,
-                svc.conn.worker_capabilities,
-            )
-            .await?;
         let server_url = worker_server_url(&svc.conn.gradient_url)?;
+        let registered = crate::events::register_worker(
+            &svc.state,
+            &svc.conn,
+            &svc.gradient,
+            launch,
+            &display_name,
+        )
+        .await?;
         let manifest = WorkerPod {
             capabilities: svc.conn.worker_capabilities,
             connection: &svc.conn.name,
@@ -154,7 +151,7 @@ impl KubernetesLauncher {
             pool,
             cluster: &self.config,
             server_url: &server_url,
-            worker_id,
+            worker_id: registered.worker_id,
             idle_timeout: svc.conn.idle_timeout,
             max_lifetime: svc.conn.max_lifetime,
             nix_config: nix_config(
@@ -163,9 +160,14 @@ impl KubernetesLauncher {
             ),
         }
         .manifest();
-        let pod = self.client.create_pod(&manifest).await?;
-        let secret = peers_secret(&pod, registered.team, &registered.token);
-        self.client.create_secret(&secret).await
+        let published = async {
+            let pod = self.client.create_pod(&manifest).await?;
+            let secret = peers_secret(&pod, registered.team, &registered.token);
+            self.client.create_secret(&secret).await
+        }
+        .await;
+        svc.state.finish_registration(launch).await?;
+        published
     }
 
     async fn remove_leftover_pods(&self, svc: &ConnectionService) -> anyhow::Result<()> {

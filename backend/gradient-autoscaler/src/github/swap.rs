@@ -50,24 +50,19 @@ pub async fn swap(
         .filter(|launch| launch.external_id == run_id && launch.state.is_open())
         .ok_or(SwapError::UnknownLaunch)?;
 
-    let worker_id = Uuid::new_v4();
-    if !state.mark_swapped(launch.id, worker_id).await? {
+    let server_url = worker_server_url(&conn.gradient_url)?;
+    if !state.mark_swapped(launch.id, None).await? {
         return Err(SwapError::AlreadySwapped);
     }
 
     let display_name = format!("gha-{}-{}", claims.run_id, claims.run_attempt);
-    let registered = gradient
-        .register_team_worker_with_capabilities(
-            &conn.team,
-            worker_id,
-            &display_name,
-            conn.worker_capabilities,
-        )
-        .await?;
+    let registered =
+        crate::events::register_worker(state, conn, gradient, &launch, &display_name).await?;
+    state.finish_registration(&launch).await?;
     Ok(SwapResponse {
-        server_url: worker_server_url(&conn.gradient_url)?,
+        server_url,
         team: registered.team,
-        worker_id,
+        worker_id: registered.worker_id,
         token: registered.token,
     })
 }

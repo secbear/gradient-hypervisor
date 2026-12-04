@@ -31,6 +31,8 @@ pub struct Launch {
     pub worker_id: Option<Uuid>,
     pub swapped: bool,
     pub dispatched_at: OffsetDateTime,
+    pub registration_pending: bool,
+    pub cleanup_outcome: Option<LaunchState>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,6 +109,8 @@ impl Launch {
             worker_id: None,
             swapped: false,
             dispatched_at: OffsetDateTime::now_utc(),
+            registration_pending: false,
+            cleanup_outcome: None,
         }
     }
 
@@ -121,12 +125,39 @@ impl Launch {
             worker_id: worker_id.map(|id| id.parse()).transpose()?,
             swapped: row.try_get("swapped")?,
             dispatched_at: OffsetDateTime::from_unix_timestamp(row.try_get("dispatched_at")?)?,
+            registration_pending: row.try_get("registration_pending")?,
+            cleanup_outcome: row
+                .try_get::<Option<String>, _>("cleanup_outcome")?
+                .map(|outcome| outcome.parse())
+                .transpose()?,
         })
     }
 }
 
 fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
+}
+
+async fn retry_sqlite_busy<Fut>(
+    mut operation: impl FnMut() -> Fut + Send,
+) -> sqlx::Result<sqlx::sqlite::SqliteQueryResult>
+where
+    Fut: std::future::Future<Output = sqlx::Result<sqlx::sqlite::SqliteQueryResult>> + Send,
+{
+    loop {
+        match operation().await {
+            Err(sqlx::Error::Database(error))
+                if error.code().is_some_and(|code| {
+                    code.parse::<i32>()
+                        .is_ok_and(|code| matches!(code & 0xff, 5 | 6))
+                }) =>
+            {
+                // SQLite's extended result codes retain the primary code in the low byte.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 impl State {
@@ -157,8 +188,8 @@ impl State {
 
     pub async fn insert_launch(&self, launch: &Launch) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO launch (id, connection, external_id, label, state, worker_id, swapped, dispatched_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO launch (id, connection, external_id, label, state, worker_id, swapped, dispatched_at, updated_at, registration_pending, cleanup_outcome)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(launch.id.to_string())
         .bind(&launch.connection)
@@ -169,6 +200,8 @@ impl State {
         .bind(launch.swapped)
         .bind(launch.dispatched_at.unix_timestamp())
         .bind(now())
+        .bind(launch.registration_pending)
+        .bind(launch.cleanup_outcome.map(LaunchState::as_str))
         .execute(&self.0)
         .await?;
         Ok(())
@@ -211,18 +244,75 @@ impl State {
     }
 
     pub async fn advance_launch(&self, id: Uuid, to: LaunchState) -> anyhow::Result<bool> {
+        anyhow::ensure!(to.is_open(), "advancing a launch requires an open state");
         let earlier: Vec<LaunchState> = OPEN_STATES.into_iter().filter(|s| *s < to).collect();
-        self.move_launch(id, to, &earlier, "").await
+        self.move_launch(id, to, &earlier, " AND cleanup_outcome IS NULL")
+            .await
     }
 
     pub async fn close_launch(&self, id: Uuid, to: LaunchState) -> anyhow::Result<bool> {
-        self.move_launch(id, to, &OPEN_STATES, "").await
+        anyhow::ensure!(!to.is_open(), "closed launch outcome must be terminal");
+        Ok(sqlx::query(
+            "UPDATE launch SET state = ?, updated_at = ? WHERE id = ? AND registration_pending = 0
+             AND (cleanup_outcome IS NULL OR cleanup_outcome = ?) AND state IN (?, ?, ?, ?)",
+        )
+        .bind(to.as_str())
+        .bind(now())
+        .bind(id.to_string())
+        .bind(to.as_str())
+        .bind(OPEN_STATES[0].as_str())
+        .bind(OPEN_STATES[1].as_str())
+        .bind(OPEN_STATES[2].as_str())
+        .bind(OPEN_STATES[3].as_str())
+        .execute(&self.0)
+        .await?
+        .rows_affected()
+            == 1)
     }
 
-    pub async fn claim_cancel(&self, id: Uuid) -> anyhow::Result<bool> {
-        let waiting = [LaunchState::Dispatched, LaunchState::Queued];
-        self.move_launch(id, LaunchState::Cancelled, &waiting, " AND swapped = 0")
-            .await
+    pub async fn claim_cancel(&self, launch: &Launch) -> anyhow::Result<bool> {
+        Ok(sqlx::query(
+            "UPDATE launch SET cleanup_outcome = 'cancelled', updated_at = ?
+             WHERE id = ? AND connection = ? AND swapped = 0 AND registration_pending = 0
+             AND cleanup_outcome IS NULL AND worker_id IS ? AND state IN (?, ?)",
+        )
+        .bind(now())
+        .bind(launch.id.to_string())
+        .bind(&launch.connection)
+        .bind(launch.worker_id.map(|id| id.to_string()))
+        .bind(LaunchState::Dispatched.as_str())
+        .bind(LaunchState::Queued.as_str())
+        .execute(&self.0)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    pub async fn begin_cleanup(
+        &self,
+        launch: &Launch,
+        outcome: LaunchState,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(!outcome.is_open(), "cleanup outcome must be terminal");
+        Ok(sqlx::query(
+            "UPDATE launch SET cleanup_outcome = ?, updated_at = ?
+             WHERE id = ? AND connection = ? AND registration_pending = 0 AND worker_id IS ?
+             AND (cleanup_outcome IS NULL OR cleanup_outcome = ?) AND state IN (?, ?, ?, ?)",
+        )
+        .bind(outcome.as_str())
+        .bind(now())
+        .bind(launch.id.to_string())
+        .bind(&launch.connection)
+        .bind(launch.worker_id.map(|id| id.to_string()))
+        .bind(outcome.as_str())
+        .bind(OPEN_STATES[0].as_str())
+        .bind(OPEN_STATES[1].as_str())
+        .bind(OPEN_STATES[2].as_str())
+        .bind(OPEN_STATES[3].as_str())
+        .execute(&self.0)
+        .await?
+        .rows_affected()
+            == 1)
     }
 
     async fn move_launch(
@@ -249,12 +339,13 @@ impl State {
         Ok(query.execute(&self.0).await?.rows_affected() == 1)
     }
 
-    pub async fn mark_swapped(&self, id: Uuid, worker_id: Uuid) -> anyhow::Result<bool> {
+    pub async fn mark_swapped(&self, id: Uuid, worker_id: Option<Uuid>) -> anyhow::Result<bool> {
         let result = sqlx::query(
             "UPDATE launch SET swapped = 1, worker_id = ?, updated_at = ?
-             WHERE id = ? AND swapped = 0 AND state IN (?, ?, ?, ?)",
+             WHERE id = ? AND swapped = 0 AND registration_pending = 0 AND worker_id IS NULL
+             AND cleanup_outcome IS NULL AND state IN (?, ?, ?, ?)",
         )
-        .bind(worker_id.to_string())
+        .bind(worker_id.map(|id| id.to_string()))
         .bind(now())
         .bind(id.to_string())
         .bind(OPEN_STATES[0].as_str())
@@ -264,6 +355,103 @@ impl State {
         .execute(&self.0)
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn bind_worker(&self, launch: &Launch, worker_id: Uuid) -> anyhow::Result<()> {
+        let updated = retry_sqlite_busy(|| async move {
+            sqlx::query(
+                "UPDATE launch SET worker_id = ?, updated_at = ?
+             WHERE id = ? AND connection = ? AND (worker_id IS NULL OR worker_id = ?)
+             AND registration_pending = 1 AND cleanup_outcome IS NULL AND state IN (?, ?, ?, ?)",
+            )
+            .bind(worker_id.to_string())
+            .bind(now())
+            .bind(launch.id.to_string())
+            .bind(&launch.connection)
+            .bind(worker_id.to_string())
+            .bind(OPEN_STATES[0].as_str())
+            .bind(OPEN_STATES[1].as_str())
+            .bind(OPEN_STATES[2].as_str())
+            .bind(OPEN_STATES[3].as_str())
+            .execute(&self.0)
+            .await
+        })
+        .await?
+        .rows_affected();
+        anyhow::ensure!(
+            updated == 1,
+            "worker identity changed or launch is no longer open"
+        );
+        Ok(())
+    }
+
+    pub async fn begin_registration(&self, launch: &Launch) -> anyhow::Result<bool> {
+        Ok(sqlx::query(
+            "UPDATE launch SET registration_pending = 1, updated_at = ?
+             WHERE id = ? AND connection = ? AND registration_pending = 0
+             AND cleanup_outcome IS NULL AND worker_id IS NULL AND state IN (?, ?, ?, ?)",
+        )
+        .bind(now())
+        .bind(launch.id.to_string())
+        .bind(&launch.connection)
+        .bind(OPEN_STATES[0].as_str())
+        .bind(OPEN_STATES[1].as_str())
+        .bind(OPEN_STATES[2].as_str())
+        .bind(OPEN_STATES[3].as_str())
+        .execute(&self.0)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    pub async fn finish_registration(&self, launch: &Launch) -> anyhow::Result<()> {
+        let updated = retry_sqlite_busy(|| async move {
+            sqlx::query(
+                "UPDATE launch SET registration_pending = 0, updated_at = ?
+                 WHERE id = ? AND connection = ? AND registration_pending = 1 AND state IN (?, ?, ?, ?)",
+            )
+            .bind(now())
+            .bind(launch.id.to_string())
+            .bind(&launch.connection)
+            .bind(OPEN_STATES[0].as_str())
+            .bind(OPEN_STATES[1].as_str())
+            .bind(OPEN_STATES[2].as_str())
+            .bind(OPEN_STATES[3].as_str())
+            .execute(&self.0)
+            .await
+        })
+        .await?
+        .rows_affected();
+        anyhow::ensure!(updated == 1, "registration is not pending for this launch");
+        Ok(())
+    }
+
+    pub async fn fail_registration(&self, launch: &Launch, worker_id: Uuid) -> anyhow::Result<()> {
+        let updated = retry_sqlite_busy(|| async move {
+            sqlx::query(
+                "UPDATE launch SET worker_id = ?, registration_pending = 0, cleanup_outcome = 'failed', updated_at = ?
+                 WHERE id = ? AND connection = ? AND registration_pending = 1
+                 AND (worker_id IS NULL OR worker_id = ?) AND cleanup_outcome IS NULL AND state IN (?, ?, ?, ?)",
+            )
+            .bind(worker_id.to_string())
+            .bind(now())
+            .bind(launch.id.to_string())
+            .bind(&launch.connection)
+            .bind(worker_id.to_string())
+            .bind(OPEN_STATES[0].as_str())
+            .bind(OPEN_STATES[1].as_str())
+            .bind(OPEN_STATES[2].as_str())
+            .bind(OPEN_STATES[3].as_str())
+            .execute(&self.0)
+            .await
+        })
+        .await?
+        .rows_affected();
+        anyhow::ensure!(
+            updated == 1,
+            "failed registration could not retain its worker identity"
+        );
+        Ok(())
     }
 
     pub async fn profile(&self, connection: &str, label: &str) -> anyhow::Result<Option<Profile>> {
@@ -360,12 +548,205 @@ mod tests {
         state.insert_launch(&launch).await.unwrap();
         let first_worker = Uuid::new_v4();
 
-        assert!(state.mark_swapped(launch.id, first_worker).await.unwrap());
-        assert!(!state.mark_swapped(launch.id, Uuid::new_v4()).await.unwrap());
+        assert!(
+            state
+                .mark_swapped(launch.id, Some(first_worker))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !state
+                .mark_swapped(launch.id, Some(Uuid::new_v4()))
+                .await
+                .unwrap()
+        );
 
         let stored = state.launch("a", launch.id).await.unwrap().unwrap();
         assert_eq!(stored.worker_id, Some(first_worker));
         assert!(stored.swapped);
+    }
+
+    #[tokio::test]
+    async fn a_claimed_swap_binds_only_its_returned_worker() {
+        let state = State::memory().await.unwrap();
+        let launch = Launch::new("a", "7", "ubuntu-latest");
+        state.insert_launch(&launch).await.unwrap();
+        assert!(state.mark_swapped(launch.id, None).await.unwrap());
+        assert!(!state.mark_swapped(launch.id, None).await.unwrap());
+        let stored = state.launch("a", launch.id).await.unwrap().unwrap();
+        assert!(stored.swapped);
+        assert_eq!(stored.worker_id, None);
+
+        let worker_id = Uuid::new_v4();
+        assert!(state.begin_registration(&launch).await.unwrap());
+        state.bind_worker(&launch, worker_id).await.unwrap();
+        state.bind_worker(&launch, worker_id).await.unwrap();
+        assert!(state.bind_worker(&launch, Uuid::new_v4()).await.is_err());
+        let mut foreign = launch.clone();
+        foreign.connection = "other".into();
+        assert!(state.bind_worker(&foreign, worker_id).await.is_err());
+        assert_eq!(
+            state
+                .launch("a", launch.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .worker_id,
+            Some(worker_id)
+        );
+        state.finish_registration(&launch).await.unwrap();
+        state
+            .close_launch(launch.id, LaunchState::Failed)
+            .await
+            .unwrap();
+        assert!(state.bind_worker(&launch, worker_id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn completion_cannot_close_registration_or_use_a_stale_worker_identity() {
+        let state = State::memory().await.unwrap();
+        let launch = Launch::new("a", "7", "ubuntu-latest");
+        state.insert_launch(&launch).await.unwrap();
+        assert!(state.begin_registration(&launch).await.unwrap());
+        assert!(!state.begin_registration(&launch).await.unwrap());
+        assert!(
+            !state
+                .begin_cleanup(&launch, LaunchState::Failed)
+                .await
+                .unwrap()
+        );
+        assert!(!state.claim_cancel(&launch).await.unwrap());
+        assert!(
+            !state
+                .close_launch(launch.id, LaunchState::Failed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            state
+                .advance_launch(launch.id, LaunchState::Failed)
+                .await
+                .is_err()
+        );
+        let worker_id = Uuid::new_v4();
+        state.bind_worker(&launch, worker_id).await.unwrap();
+        assert!(
+            !state
+                .begin_cleanup(&launch, LaunchState::Failed)
+                .await
+                .unwrap()
+        );
+        state.finish_registration(&launch).await.unwrap();
+        assert!(
+            !state
+                .begin_cleanup(&launch, LaunchState::Failed)
+                .await
+                .unwrap()
+        );
+        assert!(!state.claim_cancel(&launch).await.unwrap());
+        let current = state.launch("a", launch.id).await.unwrap().unwrap();
+        assert!(
+            state
+                .begin_cleanup(&current, LaunchState::Failed)
+                .await
+                .unwrap()
+        );
+        assert!(!state.begin_registration(&current).await.unwrap());
+        assert!(
+            !state
+                .advance_launch(launch.id, LaunchState::Connected)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !state
+                .close_launch(launch.id, LaunchState::Completed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            state
+                .close_launch(launch.id, LaunchState::Failed)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_and_cleanup_claims_survive_reopening_state() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let state = State::open(file.path()).await.unwrap();
+        let launch = Launch::new("a", "7", "ubuntu-latest");
+        state.insert_launch(&launch).await.unwrap();
+        assert!(state.begin_registration(&launch).await.unwrap());
+        state.0.close().await;
+
+        let state = State::open(file.path()).await.unwrap();
+        let pending = state.launch("a", launch.id).await.unwrap().unwrap();
+        assert!(pending.registration_pending);
+        assert!(!state.begin_registration(&pending).await.unwrap());
+        let worker_id = Uuid::new_v4();
+        state.fail_registration(&pending, worker_id).await.unwrap();
+        state.0.close().await;
+
+        let state = State::open(file.path()).await.unwrap();
+        let cleanup = state.launch("a", launch.id).await.unwrap().unwrap();
+        assert_eq!(cleanup.worker_id, Some(worker_id));
+        assert_eq!(cleanup.cleanup_outcome, Some(LaunchState::Failed));
+        assert!(!cleanup.registration_pending);
+        assert_eq!(state.open_launches("a").await.unwrap().len(), 1);
+        assert!(!state.begin_registration(&cleanup).await.unwrap());
+        assert!(
+            state
+                .begin_cleanup(&cleanup, LaunchState::Failed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            state
+                .close_launch(launch.id, LaunchState::Failed)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn known_registration_finalization_retries_sqlite_busy() {
+        use sqlx::Connection as _;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(file.path())
+            .busy_timeout(std::time::Duration::from_millis(20));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let state = State::migrated(pool).await.unwrap();
+        let launch = Launch::new("a", "7", "ubuntu-latest");
+        state.insert_launch(&launch).await.unwrap();
+        assert!(state.begin_registration(&launch).await.unwrap());
+        let mut blocker = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        let (finished, ()) = tokio::join!(state.finish_registration(&launch), async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            sqlx::query("COMMIT").execute(&mut blocker).await.unwrap();
+        });
+        finished.unwrap();
+        assert!(
+            !state
+                .launch("a", launch.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .registration_pending
+        );
     }
 
     #[tokio::test]
@@ -378,16 +759,16 @@ mod tests {
 
         assert!(
             state
-                .mark_swapped(swapped.id, Uuid::new_v4())
+                .mark_swapped(swapped.id, Some(Uuid::new_v4()))
                 .await
                 .unwrap()
         );
-        assert!(!state.claim_cancel(swapped.id).await.unwrap());
+        assert!(!state.claim_cancel(&swapped).await.unwrap());
 
-        assert!(state.claim_cancel(cancelled.id).await.unwrap());
+        assert!(state.claim_cancel(&cancelled).await.unwrap());
         assert!(
             !state
-                .mark_swapped(cancelled.id, Uuid::new_v4())
+                .mark_swapped(cancelled.id, Some(Uuid::new_v4()))
                 .await
                 .unwrap()
         );

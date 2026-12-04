@@ -161,7 +161,7 @@ async fn run_completed_deletes_recorded_worker_only() {
     fixture
         .svc
         .state
-        .mark_swapped(finished.id, finished_worker)
+        .mark_swapped(finished.id, Some(finished_worker))
         .await
         .unwrap();
     fixture
@@ -173,7 +173,7 @@ async fn run_completed_deletes_recorded_worker_only() {
     fixture
         .svc
         .state
-        .mark_swapped(still_running.id, Uuid::new_v4())
+        .mark_swapped(still_running.id, Some(Uuid::new_v4()))
         .await
         .unwrap();
 

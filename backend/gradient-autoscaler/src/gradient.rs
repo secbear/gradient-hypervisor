@@ -68,6 +68,7 @@ pub struct WorkerLive {
 
 #[derive(Debug, Clone)]
 pub struct RegisteredWorker {
+    pub worker_id: Uuid,
     pub team: Uuid,
     pub token: String,
 }
@@ -92,13 +93,13 @@ struct ServerConfig {
 
 #[derive(Deserialize)]
 struct RegisteredTeamWorker {
-    team: Uuid,
-    token: Option<String>,
+    id: Uuid,
+    peer_id: Uuid,
+    token: String,
 }
 
 #[derive(Serialize)]
 struct RegisterTeamWorkerRequest<'a> {
-    worker_id: Uuid,
     display_name: &'a str,
     #[serde(flatten)]
     capabilities: WorkerCapabilities,
@@ -172,12 +173,10 @@ impl GradientClient {
     pub async fn register_team_worker(
         &self,
         team: &str,
-        worker_id: Uuid,
         display_name: &str,
     ) -> anyhow::Result<RegisteredWorker> {
         self.register_team_worker_with_capabilities(
             team,
-            worker_id,
             display_name,
             WorkerCapabilities::default(),
         )
@@ -187,24 +186,20 @@ impl GradientClient {
     pub async fn register_team_worker_with_capabilities(
         &self,
         team: &str,
-        worker_id: Uuid,
         display_name: &str,
         capabilities: WorkerCapabilities,
     ) -> anyhow::Result<RegisteredWorker> {
         let request = self
             .request(Method::POST, &format!("/api/v1/teams/{team}/workers"))
             .json(&RegisterTeamWorkerRequest {
-                worker_id,
                 display_name,
                 capabilities,
             });
         let registered: RegisteredTeamWorker = self.message(request).await?;
-        let token = registered.token.ok_or_else(|| {
-            anyhow::anyhow!("Gradient registered worker {worker_id} without a token")
-        })?;
         Ok(RegisteredWorker {
-            team: registered.team,
-            token,
+            worker_id: registered.id,
+            team: registered.peer_id,
+            token: registered.token,
         })
     }
 
