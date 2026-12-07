@@ -70,6 +70,40 @@ async fn scale_dispatches_and_records_the_launch() {
 }
 
 #[tokio::test]
+async fn scale_does_not_dispatch_after_shutdown_during_launcher_discovery() {
+    let server = MockServer::start().await;
+    demand(
+        &server,
+        json!([{ "architecture": "x86_64-linux", "required_features": [], "build_count": 2 }]),
+    )
+    .await;
+    let svc = common::github_service(&server.uri()).await;
+    let stopping = svc.clone();
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/runners"))
+        .respond_with(move |_: &wiremock::Request| {
+            stopping.stop_launching();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "default_branch": "trunk", "private": true, "owner": { "type": "Organization" }
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    scale(&svc).await.unwrap();
+
+    assert!(svc.state.open_launches("ops").await.unwrap().is_empty());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method.as_str() == "GET")
+    );
+}
+
+#[tokio::test]
 async fn scale_cancels_queued_run_once_demand_is_gone() {
     let server = MockServer::start().await;
     demand(&server, json!([])).await;

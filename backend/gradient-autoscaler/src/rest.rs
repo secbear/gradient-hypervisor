@@ -1,4 +1,5 @@
 use anyhow::Context;
+use reqwest::redirect::Policy;
 use reqwest::{Certificate, Client, ClientBuilder, RequestBuilder, Response, StatusCode};
 use std::time::Duration;
 
@@ -19,9 +20,35 @@ pub(crate) fn http_client() -> Client {
     client_builder().build().expect("TLS backend initializes")
 }
 
-pub(crate) fn http_client_trusting(ca_pem: &[u8]) -> anyhow::Result<Client> {
+pub(crate) fn http_client_without_redirects() -> Client {
+    client_builder()
+        .redirect(Policy::none())
+        .build()
+        .expect("TLS backend initializes")
+}
+
+pub(crate) fn http_client_trusting(ca_pem: &[u8], redirects: Policy) -> anyhow::Result<Client> {
+    Ok(with_ca(client_builder().redirect(redirects), ca_pem)?.build()?)
+}
+
+pub(crate) fn http_client_for_publication(
+    ca_pem: Option<&[u8]>,
+    direct: bool,
+) -> anyhow::Result<Client> {
+    let builder = client_builder()
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never());
+    let builder = if direct { builder.no_proxy() } else { builder };
+    Ok(match ca_pem {
+        Some(ca) => with_ca(builder, ca)?,
+        None => builder,
+    }
+    .build()?)
+}
+
+fn with_ca(builder: ClientBuilder, ca_pem: &[u8]) -> anyhow::Result<ClientBuilder> {
     let certificate = Certificate::from_pem(ca_pem).context("parsing the CA certificate")?;
-    Ok(client_builder().add_root_certificate(certificate).build()?)
+    Ok(builder.add_root_certificate(certificate))
 }
 
 fn client_builder() -> ClientBuilder {

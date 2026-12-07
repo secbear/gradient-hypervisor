@@ -13,6 +13,7 @@ rust-version = "1.88"
 anyhow             = { version = "1.0", default-features = false, features = ["std"] }
 axum               = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 base64             = { version = "0.22", default-features = false, features = ["std"] }
+chrono             = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap               = { version = "4.6", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 hex                = { version = "0.4", default-features = false, features = ["std"] }
 hmac               = { version = "0.12", default-features = false }
@@ -22,6 +23,7 @@ rand               = { version = "0.9", default-features = false, features = ["s
 # Retain the redirect credential-stripping and proxy-authentication fixes.
 # https://github.com/seanmonstar/reqwest/blob/de55373434f07f42926599dbb5a88550d8e55112/CHANGELOG.md
 reqwest            = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query", "charset", "http2"] }
+rustix             = { version = "1.1", default-features = false, features = ["std", "fs"] }
 serde              = { version = "1.0", default-features = false, features = ["std", "derive"] }
 serde_ignored      = { version = "0.1" }
 serde_json         = { version = "1.0", default-features = false, features = ["std"] }

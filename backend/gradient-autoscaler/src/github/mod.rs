@@ -48,6 +48,9 @@ impl GitHubLauncher {
         let branch = self.client.repository_info().await?.default_branch;
         let worker_flake = self.worker_flake(svc).await?;
         for kind in kinds {
+            if !svc.accepting_launches() {
+                break;
+            }
             if let Err(error) = self.dispatch(svc, kind, &branch, &worker_flake).await {
                 tracing::error!(connection = %svc.conn.name, label = %kind.label, "dispatching worker run: {error:#}");
             }

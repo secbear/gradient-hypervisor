@@ -419,6 +419,7 @@ in
         LoadCredential = lib.flatten (mapAttrsToList credentials cfg.connections);
         Restart = "on-failure";
         RestartSec = 5;
+        TimeoutStopSec = lib.mkDefault 90;
 
         CapabilityBoundingSet = "";
         LockPersonality = true;

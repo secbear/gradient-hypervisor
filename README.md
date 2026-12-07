@@ -36,6 +36,7 @@ Starts temporary Gradient team workers when connected workers cannot handle wait
 - Tasks using the autoscaler need `wait_for_workers`, so evaluations wait for a worker to start instead of aborting after 300 seconds.
 - Gradient must reach `publicUrl` for the `worker.demand` webhook.
 - The API key belongs to a user with the Admin role in the team.
+- Use one autoscaler per state directory, on storage that supports advisory file locks.
 
 ## Images
 

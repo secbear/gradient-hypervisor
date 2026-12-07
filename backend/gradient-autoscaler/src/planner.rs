@@ -10,6 +10,10 @@ const FAILURES_BEFORE_BACKOFF: u32 = 2;
 const BACKOFF: Duration = Duration::minutes(10);
 const LINUX_SYSTEMS: [&str; 2] = ["x86_64-linux", "aarch64-linux"];
 
+fn usable(launch: &Launch) -> bool {
+    launch.cleanup_outcome.is_none() && !launch.has_registration_intent
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub launch: Vec<String>,
@@ -117,7 +121,7 @@ impl<'a> Planner<'a> {
     fn cover_build(&mut self, system: &str, features: &[String]) {
         let covering_open = (0..self.open.len()).find(|&i| {
             !self.used[i]
-                && self.open[i].cleanup_outcome.is_none()
+                && usable(&self.open[i])
                 && self
                     .kind(&self.open[i].label)
                     .and_then(|kind| kind.profile.as_ref())
@@ -148,7 +152,7 @@ impl<'a> Planner<'a> {
             if let Some(i) = self
                 .open
                 .iter()
-                .position(|launch| launch.label == kind.label && launch.cleanup_outcome.is_none())
+                .position(|launch| launch.label == kind.label && usable(launch))
             {
                 self.used[i] = true;
                 return true;
@@ -165,9 +169,9 @@ impl<'a> Planner<'a> {
             kind.and_then(|k| k.profile.as_ref())
                 .is_some_and(|p| p.runs_linux())
         };
-        if let Some(i) = (0..self.open.len()).find(|&i| {
-            self.open[i].cleanup_outcome.is_none() && runs_linux(self.kind(&self.open[i].label))
-        }) {
+        if let Some(i) = (0..self.open.len())
+            .find(|&i| usable(&self.open[i]) && runs_linux(self.kind(&self.open[i].label)))
+        {
             self.used[i] = true;
             return;
         }
@@ -206,11 +210,7 @@ impl<'a> Planner<'a> {
 
     fn cancel_unneeded(&mut self) {
         for (launch, used) in self.open.iter().zip(&self.used) {
-            if !used
-                && !launch.swapped
-                && launch.cleanup_outcome.is_none()
-                && launch.state.is_waiting_for_runner()
-            {
+            if !used && !launch.swapped && usable(launch) && launch.state.is_waiting_for_runner() {
                 self.plan.cancel.push(launch.id);
             }
         }
@@ -289,9 +289,19 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_launches_reserve_limits_without_supplying_capacity() {
+    fn unavailable_launches_reserve_limits_without_supplying_capacity() {
         let mut closing = open("ubuntu-latest", 1, LaunchState::Queued);
         closing.cleanup_outcome = Some(LaunchState::Cancelled);
+        let journaled = Launch {
+            has_registration_intent: true,
+            ..open("ubuntu-latest", 2, LaunchState::Dispatched)
+        };
+        for launch in [closing, journaled] {
+            assert_unavailable_launch(launch);
+        }
+    }
+
+    fn assert_unavailable_launch(launch: Launch) {
         for demand in [
             builds(&[("x86_64-linux", &[])]),
             TeamDemand {
@@ -305,7 +315,7 @@ mod tests {
         ] {
             let available = plan(
                 &demand,
-                &[closing.clone()],
+                std::slice::from_ref(&launch),
                 &standard_kinds(),
                 &limits(),
                 &no_backoff(),
@@ -317,7 +327,7 @@ mod tests {
             assert!(
                 plan(
                     &demand,
-                    &[closing.clone()],
+                    std::slice::from_ref(&launch),
                     &standard_kinds(),
                     &full,
                     &no_backoff()
@@ -331,7 +341,7 @@ mod tests {
         assert!(
             plan(
                 &builds(&[("x86_64-linux", &[])]),
-                &[closing.clone()],
+                std::slice::from_ref(&launch),
                 &standard_kinds(),
                 &per_kind,
                 &no_backoff()
@@ -345,7 +355,7 @@ mod tests {
         }
         let trial = plan(
             &builds(&[("x86_64-linux", &["hsm"])]),
-            &[closing],
+            &[launch],
             &unknown,
             &limits(),
             &no_backoff(),

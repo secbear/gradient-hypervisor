@@ -1,7 +1,8 @@
 use crate::config::pod_options::{PEERS_DIR, PEERS_VOLUME, STATE_DIR, STATE_VOLUME};
 use crate::config::{Kubernetes, Pool, WorkerCapabilities};
-use crate::kubernetes::client::Pod;
+use crate::kubernetes::client::{ObjectMeta, Pod};
 use crate::launcher::Progress;
+use k8s_openapi::api::core::v1::Pod as NativePod;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -31,8 +32,67 @@ pub struct WorkerPod<'a> {
     pub capabilities: WorkerCapabilities,
 }
 
+const POD_NAME_PREFIX: &str = "gradient-worker-";
+const WORKER_CONTAINER_NAME: &str = "worker";
+const WORKER_ID_ENV: &str = "GRADIENT_WORKER_ID";
+
 pub fn pod_name(launch_id: Uuid) -> String {
-    format!("gradient-worker-{launch_id}")
+    format!("{POD_NAME_PREFIX}{launch_id}")
+}
+
+pub(super) fn pod_launch_id(name: &str) -> Option<Uuid> {
+    name.strip_prefix(POD_NAME_PREFIX)?.parse().ok()
+}
+
+pub(super) fn matches_publication_pod(
+    pod: &NativePod,
+    name: &str,
+    namespace: &str,
+    connection: &str,
+    launch_id: Uuid,
+    worker_id: Uuid,
+    expected_uid: Option<&str>,
+) -> bool {
+    let metadata = &pod.metadata;
+    if metadata.name.as_deref() != Some(name)
+        || metadata.namespace.as_deref() != Some(namespace)
+        || metadata.uid.as_deref().is_none_or(|uid| {
+            uid.trim().is_empty() || expected_uid.is_some_and(|expected| uid != expected)
+        })
+    {
+        return false;
+    }
+    let Some(labels) = &metadata.labels else {
+        return false;
+    };
+    if labels.get(CONNECTION_LABEL).map(String::as_str) != Some(connection)
+        || labels
+            .get(LAUNCH_LABEL)
+            .and_then(|value| value.parse().ok())
+            != Some(launch_id)
+    {
+        return false;
+    }
+    let Some(spec) = &pod.spec else { return false };
+    let mut workers = spec
+        .containers
+        .iter()
+        .filter(|container| container.name == WORKER_CONTAINER_NAME);
+    let Some(worker) = workers.next() else {
+        return false;
+    };
+    if workers.next().is_some() {
+        return false;
+    }
+    let mut ids = worker
+        .env
+        .iter()
+        .flatten()
+        .filter(|var| var.name == WORKER_ID_ENV);
+    ids.next().is_some_and(|id| {
+        id.value_from.is_none()
+            && id.value.as_deref().and_then(|value| value.parse().ok()) == Some(worker_id)
+    }) && ids.next().is_none()
 }
 
 impl WorkerPod<'_> {
@@ -62,7 +122,7 @@ impl WorkerPod<'_> {
                     .map(|secret| json!({ "name": secret }))
                     .collect::<Vec<_>>(),
                 "containers": [{
-                    "name": "worker",
+                    "name": WORKER_CONTAINER_NAME,
                     "image": self.cluster.image,
                     "env": self.env(),
                     "resources": self.resources(),
@@ -93,7 +153,7 @@ impl WorkerPod<'_> {
     fn env(&self) -> Vec<Value> {
         let mut env = vec![
             ("GRADIENT_WORKER_SERVER_URL", self.server_url.to_owned()),
-            ("GRADIENT_WORKER_ID", self.worker_id.to_string()),
+            (WORKER_ID_ENV, self.worker_id.to_string()),
             ("GRADIENT_WORKER_PEERS_FILE", format!("{PEERS_DIR}/peers")),
             ("GRADIENT_WORKER_BASE_DIR", STATE_DIR.to_owned()),
             (
@@ -156,18 +216,18 @@ impl WorkerPod<'_> {
     }
 }
 
-pub fn peers_secret(pod: &Pod, team: Uuid, token: &str) -> Value {
+pub fn peers_secret(pod: &ObjectMeta, team: Uuid, token: &str) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "Secret",
         "metadata": {
-            "name": pod.metadata.name,
-            "labels": pod.metadata.labels,
+            "name": pod.name,
+            "labels": pod.labels,
             "ownerReferences": [{
                 "apiVersion": "v1",
                 "kind": "Pod",
-                "name": pod.metadata.name,
-                "uid": pod.metadata.uid,
+                "name": pod.name,
+                "uid": pod.uid,
             }],
         },
         "type": "Opaque",
@@ -324,11 +384,70 @@ mod tests {
         }))
         .unwrap();
         let team = Uuid::from_u128(3);
-        let secret = peers_secret(&pod, team, "tok");
+        let secret = peers_secret(&pod.metadata, team, "tok");
 
         assert_eq!(secret["stringData"]["peers"], format!("{team}:tok\n"));
         assert_eq!(secret["metadata"]["ownerReferences"][0]["uid"], "abc");
         assert_eq!(secret["metadata"]["labels"][CONNECTION_LABEL], "ops");
+    }
+
+    #[test]
+    fn publication_pod_requires_the_named_launch_and_one_literal_worker_identity() {
+        let launch = Uuid::from_u128(1);
+        let worker = Uuid::from_u128(7);
+        let name = pod_name(launch);
+        let pod = json!({
+            "metadata": {
+                "name": name, "namespace": "ci", "uid": "pod-uid",
+                "labels": { "gradient.wavelens.io/connection": "ops", "gradient.wavelens.io/launch": launch }
+            },
+            "spec": { "containers": [{ "name": "worker", "env": [
+                { "name": "GRADIENT_WORKER_ID", "value": worker },
+            ] }] }
+        });
+        let matches = |pod, uid| {
+            let pod = serde_json::from_value(pod).unwrap();
+            matches_publication_pod(&pod, &name, "ci", "ops", launch, worker, uid)
+        };
+        assert!(matches(pod.clone(), None));
+        assert!(matches(pod.clone(), Some("pod-uid")));
+        assert!(!matches(pod.clone(), Some("earlier-pod-uid")));
+        for (path, value) in [
+            ("/metadata/name", json!("other")),
+            ("/metadata/namespace", json!("other")),
+            ("/metadata/uid", json!("")),
+            (
+                "/metadata/labels/gradient.wavelens.io~1connection",
+                json!("other"),
+            ),
+            (
+                "/metadata/labels/gradient.wavelens.io~1launch",
+                json!(Uuid::nil()),
+            ),
+            ("/spec/containers/0/name", json!("sidecar")),
+            ("/spec/containers/0/env", json!([])),
+            ("/spec/containers/0/env/0/value", json!(Uuid::nil())),
+            (
+                "/spec/containers/0/env/0",
+                json!({
+                    "name": "GRADIENT_WORKER_ID", "valueFrom": { "fieldRef": { "fieldPath": "metadata.uid" } }
+                }),
+            ),
+            (
+                "/spec/containers/0/env",
+                json!([
+                    { "name": "GRADIENT_WORKER_ID", "value": worker },
+                    { "name": "GRADIENT_WORKER_ID", "value": worker },
+                ]),
+            ),
+        ] {
+            let mut other = pod.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert!(
+                !matches(other, None),
+                "unexpected match with different {path}"
+            );
+        }
     }
 
     #[test]

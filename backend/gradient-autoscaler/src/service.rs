@@ -4,6 +4,7 @@ use crate::kinds::{Kind, apply_learned};
 use crate::launcher::Launcher;
 use crate::state::State;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 use url::Url;
 
@@ -14,6 +15,7 @@ pub struct ConnectionService {
     pub launcher: Launcher,
     pub state: State,
     pub wake: Notify,
+    stopping: AtomicBool,
     discovered_kinds: RwLock<Vec<Kind>>,
 }
 
@@ -33,8 +35,17 @@ impl ConnectionService {
             launcher,
             state,
             wake: Notify::new(),
+            stopping: AtomicBool::new(false),
             discovered_kinds,
         }
+    }
+
+    pub fn stop_launching(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn accepting_launches(&self) -> bool {
+        !self.stopping.load(Ordering::Relaxed)
     }
 
     pub fn endpoint(&self, kind: &str) -> String {

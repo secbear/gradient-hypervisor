@@ -1,15 +1,23 @@
 use crate::config::WorkerCapabilities;
 use crate::rest::send;
 use reqwest::{Client, Method};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
+pub use crate::rest::ApiError;
+pub mod registration;
+pub use registration::{
+    Receipt, RegistrationIntent, RegistrationResult, RegistrationScope, RegistrationStatus,
+    WorkerRegistrationRequest, WorkerRegistrationResponse,
+};
+
 #[derive(Clone)]
 pub struct GradientClient {
     http: Client,
+    registration_http: Client,
     base: Url,
     api_key: String,
 }
@@ -98,13 +106,6 @@ struct RegisteredTeamWorker {
     token: String,
 }
 
-#[derive(Serialize)]
-struct RegisterTeamWorkerRequest<'a> {
-    display_name: &'a str,
-    #[serde(flatten)]
-    capabilities: WorkerCapabilities,
-}
-
 #[derive(Deserialize)]
 struct CreatedWebhook {
     secret: String,
@@ -119,6 +120,7 @@ impl GradientClient {
     pub fn new(base: Url, api_key: String) -> GradientClient {
         GradientClient {
             http: crate::rest::http_client(),
+            registration_http: crate::rest::http_client_without_redirects(),
             base,
             api_key,
         }
@@ -191,10 +193,7 @@ impl GradientClient {
     ) -> anyhow::Result<RegisteredWorker> {
         let request = self
             .request(Method::POST, &format!("/api/v1/teams/{team}/workers"))
-            .json(&RegisterTeamWorkerRequest {
-                display_name,
-                capabilities,
-            });
+            .json(&WorkerRegistrationRequest::new(display_name, capabilities));
         let registered: RegisteredTeamWorker = self.message(request).await?;
         Ok(RegisteredWorker {
             worker_id: registered.id,

@@ -6,6 +6,9 @@ use crate::state::Launch;
 use std::sync::Arc;
 
 pub async fn scale(svc: &Arc<ConnectionService>) -> anyhow::Result<()> {
+    if !svc.accepting_launches() {
+        return Ok(());
+    }
     let conn = &svc.conn;
     let demand = svc
         .gradient
@@ -38,7 +41,7 @@ pub async fn scale(svc: &Arc<ConnectionService>) -> anyhow::Result<()> {
         .iter()
         .filter_map(|label| kinds.iter().find(|kind| &kind.label == label))
         .collect();
-    if launching.is_empty() {
+    if launching.is_empty() || !svc.accepting_launches() {
         return Ok(());
     }
 

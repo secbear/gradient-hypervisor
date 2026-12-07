@@ -118,7 +118,7 @@ pub async fn finish_launch(svc: &ConnectionService, launch: &Launch) -> anyhow::
     Ok(())
 }
 
-pub async fn delete_worker(svc: &ConnectionService, launch: &Launch) -> anyhow::Result<()> {
+async fn delete_worker(svc: &ConnectionService, launch: &Launch) -> anyhow::Result<()> {
     let Some(worker_id) = launch.worker_id else {
         return Ok(());
     };
@@ -155,7 +155,11 @@ pub async fn record_connected_workers(svc: &ConnectionService) -> anyhow::Result
         .open_launches(&svc.conn.name)
         .await?
         .into_iter()
-        .filter(|launch| launch.worker_id.is_some() && launch.state < LaunchState::Connected)
+        .filter(|launch| {
+            !launch.has_registration_intent
+                && launch.worker_id.is_some()
+                && launch.state < LaunchState::Connected
+        })
         .collect();
     if waiting.is_empty() {
         return Ok(());
